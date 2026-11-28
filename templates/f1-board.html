@@ -1,0 +1,49 @@
+{#- The live board inside the F1 TV segment (f1.html polls it). Between sessions F1's feed keeps
+    the last one, so this shows its final order. -#}
+{% if let Some(b) = board %}
+<header class="f1-board-head">
+  <div>
+    <h3>{{ b.title }}</h3>
+    <p>
+      {%- if !b.status.is_empty() %}<span class="f1-status" data-live="{{ b.live }}">{{ b.status }}</span>{% endif -%}
+      {%- if !b.progress.is_empty() %} {{ b.progress }}{% endif -%}
+    </p>
+  </div>
+  {% if let Some((flag, tone)) = b.track %}<span class="f1-flag" data-tone="{{ tone }}">{{ flag }}</span>{% endif %}
+</header>
+{% if !b.weather.is_empty() || b.fastest.is_some() %}
+<p class="f1-facts">
+  {%- if let Some(fastest) = b.fastest %}<span>Fastest lap {{ fastest }}</span>{% endif -%}
+  {%- if !b.weather.is_empty() %}<span>{{ b.weather }}</span>{% endif -%}
+</p>
+{% endif %}
+
+<ol class="f1-tower">
+  <li class="f1-row f1-row-head" aria-hidden="true">
+    <span>Pos</span><span>Driver</span><span>{{ b.columns[0] }}</span><span>{{ b.columns[1] }}</span><span>Tyre</span><span>{{ b.columns[2] }}</span>
+  </li>
+  {% for r in b.rows %}
+  <li class="f1-row" {% if r.out %}data-out{% endif %}>
+    <span class="f1-pos">{{ r.position }}</span>
+    <span class="f1-driver" style="--team: #{{ r.colour }}" title="{{ r.name }}">
+      <b>{{ r.tla }}</b>{% if let Some(note) = r.note %}<em>{{ note }}</em>{% endif %}
+    </span>
+    <span>{{ r.cells[0] }}</span>
+    <span>{{ r.cells[1] }}</span>
+    <span class="f1-tyre">{% if let Some(t) = r.tyre %}<i data-compound="{{ t.compound }}">{{ t.letter }}</i>{{ t.laps }}{% endif %}</span>
+    <span>{{ r.cells[2] }}</span>
+  </li>
+  {% endfor %}
+</ol>
+
+{% if !b.messages.is_empty() %}
+<h3 class="f1-subhead">Race control</h3>
+<ul class="f1-messages">
+  {% for m in b.messages %}
+  <li data-tone="{{ m.tone }}"><time>{{ m.time }}</time><span>{{ m.text }}</span></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% else %}
+<p class="search-note">Live timing shows here once F1's feed answers. It holds the latest session, so between race weekends it shows the last result.</p>
+{% endif %}

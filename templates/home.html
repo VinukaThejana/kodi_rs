@@ -1,3 +1,6 @@
+{#- What's live on F1 TV comes first, and shows with Kodi off too: it plays in the browser.
+    It loads itself (f1-on-air.html) and stays hidden while nothing is on. -#}
+<section class="shelf" hx-get="f1/on-air" hx-trigger="load" hx-swap="outerHTML" hidden></section>
 {% if !online %}
 <div class="empty">
   <svg><use href="#i-power"/></svg>

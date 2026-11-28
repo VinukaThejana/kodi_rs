@@ -264,6 +264,8 @@ svg { width: 24px; height: 24px; display: block; flex: none; }
   color: var(--label-2);
 }
 .time-end { text-align: right; }
+/* A live stream's card says Live where the elapsed time would be. */
+.now-live { justify-self: start; padding: 2px 7px; border-radius: 6px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: #fff; background: var(--red); }
 
 .transport { display: flex; align-items: center; gap: 6px; }
 .transport button {
@@ -701,9 +703,11 @@ body:has(.status[data-browser="true"]) :is(.when-kodi, .segmented) { display: no
   padding: 3px;
   border-radius: 10px;
   background: rgba(118, 118, 128, 0.24);
+  overflow-x: auto; /* a last resort on the narrowest phones: the bar scrolls, never spills */
+  scrollbar-width: none;
 }
 .segmented button {
-  flex: 1 1 auto; /* five segments: size to the label so "TV Shows" fits on a phone */
+  flex: 1 0 auto; /* six segments: size to the label so "TV Shows" fits on a phone */
   padding: 7px 6px;
   white-space: nowrap;
   border-radius: 8px;
@@ -711,6 +715,10 @@ body:has(.status[data-browser="true"]) :is(.when-kodi, .segmented) { display: no
   font-weight: 600;
   color: var(--label-2);
   transition: background 0.25s var(--ease-out), color 0.25s, box-shadow 0.25s;
+}
+/* Six labels fit a 390px phone only a little smaller and tighter. */
+@media (max-width: 430px) {
+  .segmented button { padding: 7px 4px; font-size: 13px; }
 }
 .segmented button[aria-selected="true"] {
   color: #fff;
@@ -748,6 +756,20 @@ body:has(.status[data-browser="true"]) :is(.when-kodi, .segmented) { display: no
 .shelf-row::-webkit-scrollbar { display: none; }
 .shelf-row > li { scroll-snap-align: start; }
 .skeleton-wide { aspect-ratio: 16 / 9; }
+
+/* Home's live F1 TV row: a badge on the artwork says Live (red) or when it starts. */
+.f1-on-air-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
+}
+.f1-on-air-badge[data-live="true"] { letter-spacing: 0.04em; text-transform: uppercase; background: var(--red); }
 
 /* ── Show page ── */
 
@@ -1348,6 +1370,161 @@ body:has(.status[data-browser="true"]) .browser-only { display: block; }
   .app:has(.status[data-browser="true"]) :is(.key svg, .volume button svg) { width: 36px; height: 36px; }
 }
 
+/* ── F1 TV: the race weekend, quick actions and the live board (f1.html, f1-board.html) ── */
+
+.f1 { display: grid; gap: 22px; }
+.f1-kicker { margin: 0 0 4px; font-size: 13px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--red); }
+.f1-weekend .addon-title { margin-bottom: 4px; }
+.f1-place { margin: 0; font-size: 15px; color: var(--label-2); }
+.f1-next { margin: 10px 0 0; font-size: 15px; font-weight: 600; }
+
+.f1-sessions { list-style: none; margin: 14px 0 0; padding: 0; border-radius: 12px; background: var(--elev); }
+.f1-sessions li { display: flex; align-items: center; gap: 10px; padding: 11px 14px; font-size: 15px; }
+.f1-sessions li + li { border-top: 0.5px solid var(--hairline); }
+.f1-sessions span { flex: 1; font-weight: 600; }
+.f1-sessions time { color: var(--label-2); font-variant-numeric: tabular-nums; }
+.f1-sessions b { padding: 2px 7px; border-radius: 6px; font-size: 12px; font-weight: 700; background: var(--fill-strong); }
+.f1-sessions b.f1-live { color: #fff; background: var(--red); }
+.f1-sessions [data-state="done"] :is(span, time) { color: var(--label-3); }
+
+.f1-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.f1-actions .play-button { margin-top: 0; }
+.f1-actions .search-note { flex-basis: 100%; }
+.f1-action {
+  height: 38px;
+  padding: 0 15px;
+  border-radius: 19px;
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--elev-2);
+  transition: transform 0.12s var(--ease-out), background 0.15s;
+}
+.f1-action:active { transform: scale(0.96); background: var(--fill-strong); }
+
+.f1-board-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.f1-board-head h3 { margin: 0; font-size: 17px; font-weight: 700; }
+.f1-board-head p { margin: 3px 0 0; font-size: 14px; color: var(--label-2); font-variant-numeric: tabular-nums; }
+.f1-status { font-weight: 700; color: var(--label); }
+.f1-status[data-live="true"] { color: var(--red); }
+.f1-status[data-live="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+.f1-flag { flex: none; padding: 4px 9px; border-radius: 8px; font-size: 13px; font-weight: 700; background: var(--fill-strong); }
+.f1-flag[data-tone="green"] { color: var(--green); }
+.f1-flag[data-tone="yellow"] { color: #000; background: #ffd60a; }
+.f1-flag[data-tone="orange"] { color: #000; background: var(--orange); }
+.f1-flag[data-tone="red"] { color: #fff; background: var(--red); }
+.f1-facts { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: 13px; color: var(--label-2); }
+
+/* The timing tower: position, driver, three timing columns that change with the session (see
+   f1::Board::columns), the tyre and its age. Sized in em so a 390px phone fits all six. */
+.f1-tower {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+  border-radius: 12px;
+  background: var(--elev);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.f1-row {
+  display: grid;
+  grid-template-columns: 1.8em minmax(3.6em, 1fr) 4.9em 4.3em 3em 2.6em;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+}
+.f1-row + .f1-row { border-top: 0.5px solid var(--hairline); }
+.f1-row > span:nth-child(n + 3) { text-align: right; white-space: nowrap; }
+.f1-row-head { padding-block: 10px 6px; font-size: 10px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--label-3); }
+.f1-pos { font-weight: 700; }
+.f1-driver { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.f1-driver::before { content: ""; flex: none; width: 3px; height: 16px; border-radius: 2px; background: var(--team); }
+.f1-driver em {
+  min-width: 0;
+  overflow: hidden;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--label-2);
+  background: var(--fill-strong);
+}
+.f1-row[data-out] { color: var(--label-3); }
+.f1-tyre { display: flex; justify-content: flex-end; align-items: center; gap: 4px; color: var(--label-2); }
+.f1-tyre i {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border: 2px solid var(--label-3);
+  border-radius: 50%;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 800;
+  color: var(--label);
+}
+.f1-tyre [data-compound="soft"] { border-color: #ff453a; }
+.f1-tyre [data-compound="medium"] { border-color: #ffd60a; }
+.f1-tyre [data-compound="hard"] { border-color: #f2f2f7; }
+.f1-tyre [data-compound="inter"] { border-color: #30d158; }
+.f1-tyre [data-compound="wet"] { border-color: #0a84ff; }
+
+.f1-subhead { margin: 22px 0 8px; font-size: 13px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--label-2); }
+.f1-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.f1-messages li {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--elev-2);
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.35;
+  background: var(--elev);
+}
+.f1-messages time { flex: none; color: var(--label-3); font-variant-numeric: tabular-nums; }
+.f1-messages [data-tone="red"] { border-left-color: var(--red); }
+.f1-messages [data-tone="yellow"] { border-left-color: #ffd60a; }
+.f1-messages [data-tone="green"] { border-left-color: var(--green); }
+.f1-messages [data-tone="orange"] { border-left-color: var(--orange); }
+
+/* The strip under the now-playing card while F1 TV plays live (f1-strip.html). */
+.f1-strip {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  text-align: left;
+  background: var(--material);
+  -webkit-backdrop-filter: var(--material-blur);
+  backdrop-filter: var(--material-blur);
+  font-variant-numeric: tabular-nums;
+  transition: transform 0.12s var(--ease-out);
+}
+.f1-strip:active { transform: scale(0.98); }
+.f1-strip-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.f1-strip-head .f1-flag { padding: 2px 7px; font-size: 12px; }
+.f1-strip-progress { color: var(--label-2); }
+.f1-strip-more { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; font-weight: 600; color: var(--label-2); }
+.f1-strip-more svg { width: 13px; height: 13px; transform: rotate(180deg); }
+.f1-strip-top { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.f1-strip-driver { display: flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 14px; font-weight: 700; white-space: nowrap; }
+.f1-strip-driver::before { content: ""; align-self: center; flex: none; width: 3px; height: 14px; border-radius: 2px; background: var(--team); }
+.f1-strip-driver b { color: var(--label-2); font-weight: 600; }
+.f1-strip-driver em { overflow: hidden; font-size: 12px; font-style: normal; font-weight: 500; text-overflow: ellipsis; color: var(--label-2); }
+
 @media (max-width: 899px) {
   .app:is([data-view="library"], [data-view="search"]) .device,
   .app[data-view="remote"] .library { display: none; }
@@ -1392,6 +1569,7 @@ body:has(.status[data-browser="true"]) .browser-only { display: block; }
   .episode:hover .poster-play { opacity: 1; }
   .play-button:hover { opacity: 0.88; }
   .segmented button:not([aria-selected="true"]):hover { color: var(--label); }
+  .f1-action:hover { background: var(--fill-strong); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1405,6 +1583,6 @@ body:has(.status[data-browser="true"]) .browser-only { display: block; }
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .now, .idle, .tabbar, dialog.sheet, .hud, .toast, .device { background: #1c1c1e; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .now, .idle, .tabbar, dialog.sheet, .hud, .toast, .device, .f1-strip { background: #1c1c1e; backdrop-filter: none; -webkit-backdrop-filter: none; }
   .ambient { display: none; }
 }

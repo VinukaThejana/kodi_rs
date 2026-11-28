@@ -1,6 +1,7 @@
 {#- The Search tab while the browser is open. Choosing the tab opens the site's search on the TV
     (app.js); this field fills it in, and the results are picked on the TV with the pad. -#}
 <div class="addon">
+  {% if site.searchable() %}
   <form class="search-bar" role="search" hx-post="browser/go" hx-vals='{"page": "search"}'
         data-on-tv="Searching {{ site.name() }} on the TV">
     <svg><use href="#i-search"/></svg>
@@ -8,4 +9,7 @@
            enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus>
   </form>
   <p class="search-note">The results show on the TV; pick one with the pad.</p>
+  {% else %}
+  <p class="search-note">{{ site.name() }} can't be searched from the remote. Use its menu on the TV with the pad.</p>
+  {% endif %}
 </div>

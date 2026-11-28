@@ -1,6 +1,7 @@
-{#- The library's Apple TV segment, and the Library tab while the browser is open. Apple's
-    licence server refuses Kodi's Widevine, so Apple TV+ plays in Chrome on the TV instead (see
-    browser.rs). data-on-tv switches to the remote and says what happened. -#}
+{#- A browser site's segment of the library (Apple TV, F1 TV), and the Library tab while the
+    browser is open, where `site` is the open one. Neither plays in Kodi here, so they play in
+    Chrome on the TV instead (see browser.rs). data-on-tv switches to the remote and says what
+    happened. -#}
 {% if open %}
 <div class="addon browser-pages">
   <p class="search-note">{{ site.name() }} is open on the TV. Jump to a page, then pick with the pad.</p>
@@ -10,11 +11,13 @@
         <span>Home</span><svg><use href="#i-back"/></svg>
       </button>
     </li>
+    {% if site.searchable() %}
     <li>
       <button class="folder" hx-post="browser/go" hx-vals='{"page": "search"}' data-on-tv="Opening the search on the TV">
         <span>Search</span><svg><use href="#i-back"/></svg>
       </button>
     </li>
+    {% endif %}
   </ul>
   <button class="link browser-back" hx-post="browser/close" hx-disabled-elt="this">
     <span class="when-idle">Back to Kodi</span><span class="when-busy">Starting Kodi…</span>
@@ -25,7 +28,7 @@
   <svg><use href="#i-tv"/></svg>
   <p>{{ site.name() }} plays in the browser</p>
   <span>Kodi closes and {{ site.name() }} opens full screen on the TV. Close it from the remote to come back to Kodi.</span>
-  <button class="play-button" hx-post="browser/open" hx-vals='{"site": "apple-tv"}' hx-disabled-elt="this"
+  <button class="play-button" hx-post="browser/open" hx-vals='{"site": "{{ site.slug() }}"}' hx-disabled-elt="this"
           data-on-tv="Opening {{ site.name() }} on the TV">
     <span class="when-idle">Open {{ site.name() }}</span><span class="when-busy">Opening…</span>
   </button>

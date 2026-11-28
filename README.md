@@ -24,9 +24,10 @@ and it behaves like an app.
   using, for example to listen on a laptop while watching the TV, with a **Sync**
   control to line the sound up with the picture.
 - **Turn Kodi on and off** from the remote (see [Turn On / Turn Off](#turn-on--turn-off)).
-- **Apple TV in the browser** (optional): Apple TV+ won't play in Kodi here, so the
-  Apple TV tab opens tv.apple.com full screen on the TV in Kodi's place, and the
-  remote's pad becomes a trackpad (see [Apple TV in the browser](#apple-tv-in-the-browser)).
+- **Apple TV and F1 TV in the browser** (optional): neither plays in Kodi here, so the
+  Apple TV and F1 TV tabs open tv.apple.com or f1tv.formula1.com full screen on the TV in
+  Kodi's place, and the remote's pad becomes a trackpad (see
+  [Apple TV in the browser](#apple-tv-in-the-browser)).
 
 It's a small Rust server ([Axum](https://github.com/tokio-rs/axum)) that renders HTML
 for [htmx](https://htmx.org) and talks to Kodi over its JSON-RPC API. Everything it
@@ -252,23 +253,54 @@ the **Apple TV** tab offers **Open Apple TV**, which closes Kodi and starts Chro
 mode on tv.apple.com, as the transient user unit `tv-browser`:
 
 ```sh
-systemd-run --user --unit=tv-browser --collect -E LIBSEAT_BACKEND=noop \
+systemd-run --user --unit=tv-browser --description="tv-browser: apple-tv" --collect \
+  -E LIBSEAT_BACKEND=noop \
   cage -- google-chrome-stable --kiosk --ozone-platform=wayland https://tv.apple.com/
 ```
+
+The **F1 TV** tab does the same with f1tv.formula1.com, since F1 TV has no working Kodi
+add-on. The unit's description names the open site, and the remote follows it: the status
+card, the Library tab and the TV key all go to that site. F1 TV's search isn't a page the
+remote can open, so its Search tab says to use the site's menu with the pad. An F1 TV
+subscription is needed to watch, and F1 TV decides by country what it streams.
+
+The F1 TV tab also carries the race weekend and a live board (`src/f1.rs`):
+
+- **The weekend**: round, circuit, and every session in local time, with the one that's
+  live or next, from [Jolpica](https://api.jolpi.ca), the free continuation of the Ergast
+  API (read at most every six hours).
+- **Quick actions**: Open F1 TV, or once it's open, F1 TV home, Play / Pause and Back to Kodi.
+- **The live board**: the session's order with gaps (or best laps and gaps in qualifying and
+  practice), intervals, tyres and their age, pit stops, the flag on track, the clock or lap
+  count, weather, the fastest lap and race control's messages. It comes from F1's own live
+  timing feed (SignalR Core at livetiming.formula1.com), whose timing topics need no login,
+  so the remote never uses your F1 TV sign-in. The remote connects only while the board is
+  on screen, and disconnects 90 seconds after. Between sessions the feed keeps the last one,
+  so the board shows its final order.
+- **On Home**: an **On F1 TV** row lists what's live, or starts within half an hour (the
+  race, qualifying, the pre-race show, F2…), with F1 TV's artwork and a Live badge or a
+  countdown, from F1 TV's public home page API (read at most every minute). A card opens
+  that stream's player on the TV: Kodi (or Apple TV) closes and F1 TV opens on it, or an open
+  F1 TV goes there. Chrome is started with autoplay allowed, so the stream starts by itself.
+  The row shows with Kodi off too, and hides when nothing is on.
+- **On the remote view**: while F1 TV plays during a live session, a strip under the
+  now-playing card shows the flag, the lap or clock, and the top three; tapping it opens
+  the full board. A live stream's card says **Live** instead of times (Chrome gives a stream
+  without an end an endless length), with no scrub bar or skip buttons.
 
 While it's open:
 
 - the pad is a **trackpad**: drag to move the pointer, tap to click, two fingers to scroll,
   a two-finger tap to right-click;
 - the arrow keys, Select (Enter) and Play/Pause (Space) go to the page; **Back** is the
-  browser's Back, and the **TV** key loads Apple TV's home page;
+  browser's Back, and the **TV** key loads the open site's home page;
 - the keyboard sheet types into the page and presses Enter;
 - volume and mute change the system volume (PipeWire), since Kodi isn't running.
 
 **Back to Kodi** on the remote closes the browser and Kodi starts again, as it does when
 Chrome closes any other way (Ctrl+Shift+Q on a keyboard). **Turn Off** closes the browser
 without starting Kodi. Chrome keeps its own profile in `~/.config/chrome-tv`, so you sign in
-to Apple once.
+to Apple and F1 TV once.
 
 It needs [cage](https://github.com/cage-kiosk/cage) and Google Chrome, and for the remote's
 keys and trackpad, write access to `/dev/uinput`:

@@ -1,0 +1,44 @@
+{#- The F1 TV segment of the library, and the Library tab while F1 TV is open (routes::browser_page):
+    the race weekend, quick actions, and the live board, which polls itself while it's on screen
+    (f1.rs keeps F1's timing feed connected only while it's asked for). data-on-tv switches to
+    the remote and says what happened. -#}
+<div class="f1">
+  {% if let Some(w) = weekend %}
+  <section class="f1-weekend" aria-labelledby="f1-weekend-name">
+    <p class="f1-kicker">{{ w.round }}</p>
+    <h2 id="f1-weekend-name" class="addon-title">{{ w.name }}</h2>
+    <p class="f1-place">{{ w.place }}</p>
+    {% if let Some(next) = w.next %}<p class="f1-next">{{ next }}</p>{% endif %}
+    <ol class="f1-sessions">
+      {% for s in w.sessions %}
+      <li data-state="{{ s.state }}">
+        <span>{{ s.name }}</span>
+        <time>{{ s.when }}</time>
+        {%- if s.state == "live" %}<b class="f1-live">Live</b>{% else if s.state == "next" %}<b>Next</b>{% endif -%}
+      </li>
+      {% endfor %}
+    </ol>
+  </section>
+  {% endif %}
+
+  <div class="f1-actions">
+    {% if open %}
+    <button class="f1-action" hx-post="browser/go" hx-vals='{"page": "home"}' data-on-tv="Opening F1 TV's home on the TV">F1 TV home</button>
+    <button class="f1-action" hx-post="player/play-pause" data-on-tv="Play/pause on the TV">Play / Pause</button>
+    <button class="f1-action" hx-post="browser/close" hx-disabled-elt="this">
+      <span class="when-idle">Back to Kodi</span><span class="when-busy">Starting Kodi…</span>
+    </button>
+    {% else %}
+    <button class="play-button" hx-post="browser/open" hx-vals='{"site": "f1-tv"}' hx-disabled-elt="this"
+            data-on-tv="Opening F1 TV on the TV">
+      <span class="when-idle">Open F1 TV</span><span class="when-busy">Opening…</span>
+    </button>
+    <p class="search-note">Kodi closes and F1 TV opens full screen on the TV. Close it from the remote to come back to Kodi.</p>
+    {% endif %}
+  </div>
+
+  <section class="f1-board" aria-label="Live timing" hx-get="f1/board" hx-trigger="load, every 3s [!document.hidden]"
+           hx-swap="morph:innerHTML">
+    <p class="search-note">Loading live timing…</p>
+  </section>
+</div>

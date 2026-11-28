@@ -1,0 +1,14 @@
+{#- Live timing under the now-playing card while F1 TV plays a live session (f1::Strip):
+    the flag, the lap or clock, and the top three. It opens the F1 TV tab with the full board. -#}
+<button class="f1-strip" data-view-link="library" aria-label="Live timing: open the full board">
+  <span class="f1-strip-head">
+    {% if let Some((flag, tone)) = strip.track %}<span class="f1-flag" data-tone="{{ tone }}">{{ flag }}</span>{% endif %}
+    <span class="f1-strip-progress">{{ strip.progress }}</span>
+    <span class="f1-strip-more">Full timing<svg><use href="#i-back"/></svg></span>
+  </span>
+  <span class="f1-strip-top">
+    {% for l in strip.leaders %}
+    <span class="f1-strip-driver" style="--team: #{{ l.colour }}"><b>{{ l.position }}</b>{{ l.tla }}{% if !l.gap.is_empty() %}<em>{{ l.gap }}</em>{% endif %}</span>
+    {% endfor %}
+  </span>
+</button>

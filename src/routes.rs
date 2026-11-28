@@ -12,6 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::process::Command;
@@ -19,13 +20,14 @@ use tokio::process::Command;
 use crate::{
     bluetooth::{Address, Bluetooth, BluetoothError},
     browser::{self, BrowserError, Button, Input, Key, Page, Site},
+    f1::{self, F1},
     kodi::{self, Kodi, KodiError, NavKey, Subtitle, Volume, VolumeStep},
     link::{Link, Start},
     listen::{self, Listen, ListenError},
     mpris::{Mpris, MprisError},
     sound::{self, SoundError},
     views::{
-        AddonPage, AudioSheet, BrowserPage, BrowserSearch, Choice, HomePage, IndexPage, MovieCard, MoviesFragment, Row, RowFragment, SearchPage,
+        AddonPage, AudioSheet, BrowserPage, BrowserSearch, Choice, F1Board, F1OnAir, F1Page, HomePage, IndexPage, MovieCard, MoviesFragment, Row, RowFragment, SearchPage,
         Service, ShowCard, ShowPage, ShowsFragment, Status, StatusFragment, tmdb_search_path,
     },
 };
@@ -39,6 +41,7 @@ pub struct AppState {
     pub bluetooth: Bluetooth,
     pub input: Input,
     pub mpris: Mpris,
+    pub f1: F1,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -85,6 +88,10 @@ pub fn router(state: AppState) -> Router {
         .route("/browser/move", post(pointer_move))
         .route("/browser/scroll", post(pointer_scroll))
         .route("/browser/click", post(pointer_click))
+        .route("/f1/board", get(f1_board))
+        .route("/f1/art", get(f1_art))
+        .route("/f1/on-air", get(f1_on_air))
+        .route("/f1/watch", post(f1_watch))
         .route("/kodi/launch", post(launch))
         .route("/kodi/quit", post(quit))
         .route("/art", get(art))
@@ -182,11 +189,11 @@ fn volume_hud(v: Volume) -> impl IntoResponse {
 }
 
 async fn index(State(app): State<AppState>) -> Result<Html<String>> {
-    render(IndexPage { status: Status::load(&app.kodi, &app.mpris).await })
+    render(IndexPage { status: Status::load(&app.kodi, &app.mpris, &app.f1).await })
 }
 
 async fn status(State(app): State<AppState>) -> Result<Html<String>> {
-    render(StatusFragment { status: Status::load(&app.kodi, &app.mpris).await })
+    render(StatusFragment { status: Status::load(&app.kodi, &app.mpris, &app.f1).await })
 }
 
 async fn home(State(kodi): State<Kodi>) -> Result<Html<String>> {
@@ -318,7 +325,7 @@ async fn play_link(State(kodi): State<Kodi>, Form(f): Form<LinkForm>) -> Result<
 }
 
 async fn nav(State(app): State<AppState>, Path(key): Path<NavKey>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
+    if let Some(site) = browser::open_site().await {
         match key {
             NavKey::Up => app.input.press(Key::Up)?,
             NavKey::Down => app.input.press(Key::Down)?,
@@ -326,7 +333,7 @@ async fn nav(State(app): State<AppState>, Path(key): Path<NavKey>) -> Result<imp
             NavKey::Right => app.input.press(Key::Right)?,
             NavKey::Select => app.input.press(Key::Enter)?,
             NavKey::Back => app.input.press(Key::Back)?,
-            NavKey::Home => app.input.navigate(&Page::Home.url(None))?,
+            NavKey::Home => app.input.navigate(site.url())?,
         }
         return Ok(refreshed());
     }
@@ -706,9 +713,9 @@ async fn browser_art(State(mpris): State<Mpris>) -> Result<Response> {
     Ok(([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response())
 }
 
-/// The Search tab while the browser is open: a field that searches Apple TV on the TV.
+/// The Search tab while the browser is open: a field that searches the open site on the TV.
 async fn browser_search() -> Result<Html<String>> {
-    render(BrowserSearch { site: Site::AppleTv })
+    render(BrowserSearch { site: browser::open_site().await.unwrap_or(Site::AppleTv) })
 }
 
 #[derive(Deserialize)]
@@ -717,16 +724,81 @@ struct GoForm {
     term: Option<String>,
 }
 
-/// Opens one of Apple TV's pages in the browser (a search, with `term`).
+/// Opens one of the open site's pages in the browser (a search, with `term`). A page the site
+/// doesn't have, like F1 TV's search, leaves the TV where it is.
 async fn browser_go(State(input): State<Input>, Form(f): Form<GoForm>) -> Result<impl IntoResponse> {
-    input.navigate(&f.page.url(f.term.as_deref()))?;
+    let Some(site) = browser::open_site().await else { return Ok(refreshed()) };
+    if let Some(url) = f.page.url(site, f.term.as_deref()) {
+        input.navigate(&url)?;
+    }
     Ok(refreshed())
 }
 
-/// The Apple TV segment of the library, and the Library tab while the browser is open: open
-/// Apple TV, or once it's open, jump to its pages.
-async fn browser_page(Path(site): Path<Site>) -> Result<Html<String>> {
-    render(BrowserPage { site, open: browser::is_open().await })
+/// A site's segment of the library (Apple TV, F1 TV), and the Library tab while the browser is
+/// open: open the site, or once a site is open, jump to its pages. F1 TV's adds the race
+/// weekend and the live board.
+async fn browser_page(State(f1): State<F1>, Path(site): Path<Site>) -> Result<Html<String>> {
+    let open = browser::open_site().await;
+    let site = open.unwrap_or(site);
+    if site == Site::F1Tv {
+        let weekend = f1.weekend(Timestamp::now()).await.unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            None
+        });
+        return render(F1Page { open: open.is_some(), weekend });
+    }
+    render(BrowserPage { site, open: open.is_some() })
+}
+
+/// Home's row of what's live on F1 TV (or starting soon); it refreshes itself every minute,
+/// and is empty (and hidden) when nothing is.
+async fn f1_on_air(State(f1): State<F1>) -> Result<Html<String>> {
+    render(F1OnAir { items: f1.on_air(Timestamp::now()).await })
+}
+
+#[derive(Deserialize)]
+struct WatchForm {
+    id: u64,
+}
+
+/// Opens an F1 TV stream from Home's row on the TV: F1 TV goes straight to it if it's open;
+/// otherwise Kodi, or another site, closes and F1 TV opens on it.
+async fn f1_watch(State(app): State<AppState>, Form(f): Form<WatchForm>) -> Result<impl IntoResponse> {
+    let Some(url) = app.f1.player_url(f.id).await else {
+        return Err(AppError::Launch("F1 TV doesn't list that stream any more".into()));
+    };
+    match browser::open_site().await {
+        Some(Site::F1Tv) => app.input.navigate(&url)?,
+        Some(_) => {
+            browser::close(true).await?;
+            if !browser::closed_within(Duration::from_secs(8)).await {
+                return Err(AppError::Launch("the browser didn't close, so F1 TV can't open".into()));
+            }
+            browser::open(Site::F1Tv, Some(&url)).await?;
+        }
+        None => {
+            close_kodi(&app.kodi).await?;
+            browser::open(Site::F1Tv, Some(&url)).await?;
+        }
+    }
+    Ok(refreshed())
+}
+
+#[derive(Deserialize)]
+struct F1ArtQuery {
+    #[serde(default)]
+    session: String,
+}
+
+/// F1 TV's artwork on the now-playing card (see `f1::tile`). It depends only on the query, so
+/// it can be cached.
+async fn f1_art(Query(q): Query<F1ArtQuery>) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], f1::tile(&q.session))
+}
+
+/// The F1 TV segment's live board, polled while it's on screen; asking keeps the feed connected.
+async fn f1_board(State(f1): State<F1>) -> Result<Html<String>> {
+    render(F1Board { board: f1.live.board(Timestamp::now()) })
 }
 
 #[derive(Deserialize)]
@@ -738,7 +810,7 @@ struct SiteForm {
 async fn open_browser(State(kodi): State<Kodi>, Form(f): Form<SiteForm>) -> Result<impl IntoResponse> {
     if !browser::is_open().await {
         close_kodi(&kodi).await?;
-        browser::open(f.site).await?;
+        browser::open(f.site, None).await?;
     }
     Ok(refreshed())
 }

@@ -1,4 +1,6 @@
-<section id="status" class="status" data-state="{{ status.state() }}" data-browser="{{ status.browser }}" data-muted="{{ status.muted }}"
+<section id="status" class="status" data-state="{{ status.state() }}" data-browser="{{ status.in_browser() }}"
+         data-site="{% if let Some(site) = status.browser %}{{ site.slug() }}{% endif %}"
+         data-site-name="{% if let Some(site) = status.browser %}{{ site.name() }}{% endif %}" data-muted="{{ status.muted }}"
          data-backdrop="{% if let Some(now) = status.now %}{% if let Some(src) = now.backdrop %}{{ src }}{% endif %}{% endif %}"
          {%- if let Some(now) = status.now %}
          data-title="{{ now.title }}" data-artist="{{ now.subtitle }}"
@@ -11,7 +13,7 @@
   <header class="status-head">
     <div class="status-label">
       <div>
-        <h1 class="status-device">{% if status.browser %}Apple TV{% else %}Kodi{% endif %}</h1>
+        <h1 class="status-device">{% if let Some(site) = status.browser %}{{ site.name() }}{% else %}Kodi{% endif %}</h1>
         <p class="status-title"><span class="led"></span>
           {%- match status.state() -%}
             {%- when "browser" -%}In the browser
@@ -25,7 +27,7 @@
       </div>
     </div>
     <div class="head-actions">
-      {% if status.online || status.browser %}
+      {% if status.online || status.in_browser() %}
       {#- hx-swap must be explicit: #status's morph:outerHTML is inherited and would replace #audio-body itself. -#}
       <button class="chip" hx-get="audio" hx-target="#audio-body" hx-swap="innerHTML" data-open="audio-sheet" aria-label="Audio settings">
         <svg><use href="#i-waveform"/></svg>
@@ -40,16 +42,17 @@
     </div>
   </header>
 
-  {% if status.browser %}
+  {% if let Some(site) = status.browser %}
   {#- Browser mode: the pad below is a trackpad (app.js) and the keys go to the browser (routes).
       What the page plays comes from MPRIS (mpris.rs) and shows like Kodi's. -#}
   {% if let Some(now) = status.now %}
   {#- Back to Kodi is in the power sheet meanwhile, leaving the trackpad the room. -#}
   {% include "now-playing.html" %}
+  {% if let Some(strip) = status.f1 %}{% include "f1-strip.html" %}{% endif %}
   {% else %}
   {#- The pad below carries the how-to (index.html), so this stays one line. -#}
   <div class="idle browser-bar">
-    <p>Apple TV is open on the TV</p>
+    <p>{{ site.name() }} is open on the TV</p>
     <button class="link" hx-post="browser/close" hx-disabled-elt="this">
       <span class="when-idle">Back to Kodi</span><span class="when-busy">Starting Kodi…</span>
     </button>

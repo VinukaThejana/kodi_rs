@@ -1,0 +1,25 @@
+{#- Home's row of what's live on F1 TV, or starts within half an hour (f1::OnAir). It replaces
+    itself every minute, so a race that starts while Home is open shows up; with nothing on it
+    stays, hidden, to keep checking. A card opens the stream on the TV (routes::f1_watch). -#}
+<section class="shelf f1-on-air" hx-get="f1/on-air" hx-trigger="every 60s [!document.hidden]" hx-swap="outerHTML"
+         {%- if items.is_empty() %} hidden{% endif %}>
+  {% if !items.is_empty() %}
+  <h2 class="shelf-title">On F1 TV<span class="shelf-source">Live and starting soon</span></h2>
+  <ul class="shelf-row">
+    {% for b in items %}
+    <li>
+      <button class="card" hx-post="f1/watch" hx-vals='{"id": "{{ b.id }}"}' hx-disabled-elt="this"
+              data-on-tv="Opening {{ b.label }} on F1 TV">
+        <span class="poster poster-wide">
+          {% if let Some(src) = b.image %}<img src="{{ src }}" alt="" loading="lazy" decoding="async">{% else %}<span class="poster-empty">{{ b.label }}</span>{% endif %}
+          <span class="f1-on-air-badge" data-live="{{ b.live }}">{{ b.when }}</span>
+          <span class="poster-play"><svg><use href="#i-play"/></svg></span>
+        </span>
+        <span class="card-title">{{ b.label }}</span>
+        <span class="card-year">{{ b.meeting }}</span>
+      </button>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>

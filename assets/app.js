@@ -340,10 +340,12 @@
   const wide = matchMedia("(min-width: 900px)");
 
   /** Fills #media for the current pane: search, or the selected library segment. While the
-   * browser is on the TV, both are Apple TV's instead: its pages, and a search that runs there. */
+   * browser is on the TV, both are the open site's instead: its pages, and a search that runs
+   * there. */
   function loadPane() {
     if (inBrowser()) {
-      const path = app.dataset.pane === "library" ? "browser/apple-tv" : "browser/search";
+      const site = document.querySelector(".status")?.dataset.site || "apple-tv";
+      const path = app.dataset.pane === "library" ? `browser/${site}` : "browser/search";
       htmx.ajax("GET", path, { source: document.getElementById("media"), target: "#media" });
       return;
     }
@@ -380,9 +382,16 @@
   // Kodi was just switched on: reload the pane so it stops saying "Kodi is off".
   document.body.addEventListener("launched", loadPane);
 
-  // Switching between Kodi and the browser changes what the panes hold.
+  // Switching between Kodi and the browser changes what the panes hold, and the Library labels
+  // name the open site.
   let browserShown = inBrowser();
+  const nameSite = () => {
+    const name = document.querySelector(".status")?.dataset.siteName;
+    if (name) for (const label of document.querySelectorAll("[data-site-label]")) label.textContent = name;
+  };
+  nameSite();
   document.body.addEventListener("htmx:afterSettle", () => {
+    nameSite();
     if (inBrowser() === browserShown) return;
     browserShown = inBrowser();
     loadPane();

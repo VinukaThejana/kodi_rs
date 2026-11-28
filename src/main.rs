@@ -9,6 +9,7 @@
 
 mod bluetooth;
 mod browser;
+mod f1;
 mod kodi;
 mod link;
 mod listen;
@@ -53,5 +54,6 @@ async fn main() -> std::io::Result<()> {
     tracing::info!("kodi-remote listening on http://{bind}");
     let input = browser::Input::new();
     let mpris = mpris::Mpris::new().await;
-    axum::serve(listener, routes::router(AppState { kodi, listen, bluetooth, input, mpris })).await
+    let f1 = f1::F1::new();
+    axum::serve(listener, routes::router(AppState { kodi, listen, bluetooth, input, mpris, f1 })).await
 }

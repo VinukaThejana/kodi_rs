@@ -11,6 +11,12 @@ const CHROME: &str = "org.mpris.MediaPlayer2.chromium.";
 /// MPRIS times are microseconds.
 const MICROS: f64 = 1_000_000.0;
 
+/// Whether an MPRIS length (µs) is a live stream's: Chrome gives a stream without an end the
+/// largest length it can (i64::MAX µs, some 292,000 years). Anything over a year counts.
+fn is_live(length: i64) -> bool {
+    length > 365 * 24 * 3600 * 1_000_000
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MprisError {
     #[error("no session D-Bus, so the browser's playback can't be controlled")]
@@ -52,14 +58,18 @@ struct Metadata {
 /// The browser's media, while it has some loaded (playing or paused).
 #[derive(Debug)]
 pub struct Playing {
+    /// Empty when the page gives none.
     pub title: String,
     /// The artist, else the album: what the page gives below the title.
     pub subtitle: String,
     /// The artwork as a local file Chrome wrote, if any (see [`Mpris::art_file`]).
     pub art_file: Option<String>,
     pub position: f64,
+    /// Zero for a live stream.
     pub duration: f64,
     pub paused: bool,
+    /// A live stream, which has no end to count down to or seek within.
+    pub live: bool,
 }
 
 #[derive(Clone)]
@@ -99,24 +109,27 @@ impl Mpris {
     }
 
     /// What the browser is playing; `None` when nothing is loaded (MPRIS "Stopped", or no
-    /// length yet, as on a page that hasn't started a video).
+    /// length yet, as on a page that hasn't started a video). A live stream has no duration.
     pub async fn playing(&self) -> Result<Option<Playing>> {
         let Some(player) = self.player().await? else { return Ok(None) };
         let props = self.props(&player).await?;
         let status = props.playback_status.unwrap_or_default();
         let meta = props.metadata.unwrap_or_default();
-        let duration = meta.length.unwrap_or(0) as f64 / MICROS;
-        if status == "Stopped" || duration <= 0.0 {
+        let length = meta.length.unwrap_or(0);
+        let live = is_live(length);
+        let duration = if live { 0.0 } else { length as f64 / MICROS };
+        if status == "Stopped" || (duration <= 0.0 && !live) {
             return Ok(None);
         }
         let artist = meta.artist.map(|a| a.join(", ")).filter(|a| !a.is_empty());
         Ok(Some(Playing {
-            title: meta.title.filter(|t| !t.is_empty()).unwrap_or_else(|| "Apple TV".to_owned()),
+            title: meta.title.unwrap_or_default(),
             subtitle: artist.or(meta.album).unwrap_or_default(),
             art_file: meta.art_url.as_deref().and_then(art_file).map(str::to_owned),
             position: (props.position.unwrap_or(0) as f64 / MICROS).clamp(0.0, duration),
             duration,
             paused: status != "Playing",
+            live,
         }))
     }
 
@@ -172,6 +185,12 @@ fn art_file(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_endless_length_is_a_live_stream() {
+        assert!(is_live(i64::MAX));
+        assert!(!is_live(3 * 3600 * 1_000_000), "a three-hour replay has an end");
+    }
 
     #[test]
     fn serves_only_chromes_artwork_files() {

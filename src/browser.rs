@@ -1,12 +1,13 @@
 //! Browser mode: a website full screen on the TV in Kodi's place, driven from the remote through
 //! a virtual keyboard and mouse.
 //!
-//! It exists for Apple TV+: Apple's licence server refuses the Widevine CDM as Kodi loads it
-//! (status -1002), while the same CDM inside Chrome plays. The browser is Chrome in kiosk mode
+//! It exists for sites Kodi can't play: Apple TV+ (Apple's licence server refuses the Widevine CDM
+//! as Kodi loads it, status -1002, while the same CDM inside Chrome plays) and F1 TV, which has
+//! no working Kodi add-on. The browser is Chrome in kiosk mode
 //! inside cage (a one-window Wayland compositor), run as the transient user unit `tv-browser`,
 //! the same way `/kodi/launch` runs Kodi. When the unit stops, however that happens (the remote,
 //! Ctrl+Shift+Q on the laptop, a crash), its ExecStopPost starts Kodi again, unless the remote
-//! turned the TV off.
+//! turned the TV off. The unit's description names the site it opened (see [`open_site`]).
 //!
 //! The virtual devices need write access to /dev/uinput; deploy/99-uinput.rules gives it to the
 //! `input` group.
@@ -41,24 +42,46 @@ pub type Result<T> = std::result::Result<T, BrowserError>;
 #[serde(rename_all = "kebab-case")]
 pub enum Site {
     AppleTv,
+    F1Tv,
 }
 
 impl Site {
+    const ALL: [Self; 2] = [Self::AppleTv, Self::F1Tv];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::AppleTv => "Apple TV",
+            Self::F1Tv => "F1 TV",
+        }
+    }
+
+    /// The site's id in routes and forms (`browser/{slug}`), as serde reads it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::AppleTv => "apple-tv",
+            Self::F1Tv => "f1-tv",
         }
     }
 
     pub fn url(self) -> &'static str {
         match self {
             Self::AppleTv => "https://tv.apple.com/",
+            Self::F1Tv => "https://f1tv.formula1.com/",
         }
+    }
+
+    /// Whether the remote can open the site's search (F1 TV's is only reached from its menu).
+    pub fn searchable(self) -> bool {
+        Page::Search.url(self, None).is_some()
+    }
+
+    fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.slug() == slug)
     }
 }
 
-/// A tv.apple.com page the remote opens in the browser. Only public pages: the remote doesn't
-/// read Apple's catalogue itself, it sends the TV where the site already lists it.
+/// A page of the open site the remote sends the TV to. Only public pages: the remote doesn't
+/// read the sites' catalogues itself, it sends the TV where a site already lists things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Page {
@@ -67,40 +90,69 @@ pub enum Page {
 }
 
 impl Page {
-    /// The page's URL; `term` fills in a search.
-    pub fn url(self, term: Option<&str>) -> String {
-        match (self, term.map(str::trim).filter(|t| !t.is_empty())) {
-            (Self::Home, _) => Site::AppleTv.url().to_owned(),
-            (Self::Search, None) => format!("{}search", Site::AppleTv.url()),
-            (Self::Search, Some(term)) => format!("{}search?term={}", Site::AppleTv.url(), percent_encode(term)),
+    /// The page's URL on `site`, with `term` filling in a search; `None` if the site has no
+    /// such page.
+    pub fn url(self, site: Site, term: Option<&str>) -> Option<String> {
+        let term = term.map(str::trim).filter(|t| !t.is_empty());
+        match (self, site) {
+            (Self::Home, _) => Some(site.url().to_owned()),
+            (Self::Search, Site::AppleTv) => Some(match term {
+                None => format!("{}search", site.url()),
+                Some(term) => format!("{}search?term={}", site.url(), percent_encode(term)),
+            }),
+            (Self::Search, Site::F1Tv) => None,
         }
     }
 }
 
-/// Whether the browser is on the TV.
-pub async fn is_open() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", UNIT])
-        .status()
-        .await
-        .is_ok_and(|s| s.success())
+/// The unit's description, which [`open`] sets and [`open_site`] reads back.
+fn description(site: Site) -> String {
+    format!("{UNIT}: {}", site.slug())
 }
 
-/// Starts `site` full screen on the TV. Kodi must already be closed: both need the screen.
-pub async fn open(site: Site) -> Result<()> {
+/// The site the browser has on the TV, or `None` while it's closed. A browser whose
+/// description names no site (started before sites were recorded) is Apple TV, the only site
+/// there was.
+pub async fn open_site() -> Option<Site> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show", UNIT, "--property=ActiveState,Description"])
+        .output()
+        .await
+        .ok()?;
+    let out = String::from_utf8_lossy(&out.stdout);
+    let field = |name: &str| out.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
+    if !matches!(field("ActiveState"), Some("active" | "reloading")) {
+        return None;
+    }
+    let slug = field("Description").and_then(|d| d.strip_prefix(UNIT)?.strip_prefix(": "));
+    Some(slug.and_then(Site::from_slug).unwrap_or(Site::AppleTv))
+}
+
+/// Whether the browser is on the TV.
+pub async fn is_open() -> bool {
+    open_site().await.is_some()
+}
+
+/// Starts `site` full screen on the TV, at `url` if it's one of the site's pages, else its home.
+/// Kodi must already be closed: both need the screen.
+pub async fn open(site: Site, url: Option<&str>) -> Result<()> {
+    let url = url.filter(|u| u.starts_with(site.url())).unwrap_or(site.url());
     let home = env::var("HOME").unwrap_or_default();
-    // Its own profile, so the Apple sign-in persists without touching any other Chrome profile.
+    // Its own profile, so the sites' sign-ins persist without touching any other Chrome profile.
     let profile = format!("--user-data-dir={home}/.config/chrome-tv");
     let kodi = kodi::LAUNCH.join(" ");
     let stop_post = format!(
         "ExecStopPost=/bin/sh -c 'if [ -e %t/{UNIT}-off ]; then rm -f %t/{UNIT}-off; else systemd-run --user --unit=kodi --collect --quiet {kodi}; fi'"
     );
     let out = Command::new("systemd-run")
-        .args(["--user", &format!("--unit={UNIT}"), "--collect", "--quiet", "-p", &stop_post])
+        .args(["--user", &format!("--unit={UNIT}"), &format!("--description={}", description(site))])
+        .args(["--collect", "--quiet", "-p", &stop_post])
         // cage opens the screen and input devices directly: this unit has no logind session of
         // its own (the seat's session belongs to the console), but the user may use them.
         .args(["-E", "LIBSEAT_BACKEND=noop", "--", "cage", "--", "google-chrome-stable", "--kiosk"])
-        .args(["--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check", &profile, site.url()])
+        .args(["--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check", &profile])
+        // A TV has no one to click play: a page opened on a stream (Home's live F1 card) starts it.
+        .args(["--autoplay-policy=no-user-gesture-required", url])
         .output()
         .await
         .map_err(|e| BrowserError::Launch(e.to_string()))?;
@@ -108,6 +160,18 @@ pub async fn open(site: Site) -> Result<()> {
         return Err(BrowserError::Launch(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
     }
     Ok(())
+}
+
+/// Waits up to `limit` for the browser to close; whether it did.
+pub async fn closed_within(limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while is_open().await {
+        if start.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    true
 }
 
 /// Closes the browser. Kodi comes back on its own unless `turn_off`.
@@ -393,10 +457,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pages_are_apple_tv_urls() {
-        assert_eq!(Page::Home.url(Some("ignored")), "https://tv.apple.com/");
-        assert_eq!(Page::Search.url(Some("  ")), "https://tv.apple.com/search");
-        assert_eq!(Page::Search.url(Some("ted lasso")), "https://tv.apple.com/search?term=ted%20lasso");
+    fn pages_are_each_sites_urls() {
+        let apple = Site::AppleTv;
+        assert_eq!(Page::Home.url(apple, Some("ignored")).as_deref(), Some("https://tv.apple.com/"));
+        assert_eq!(Page::Search.url(apple, Some("  ")).as_deref(), Some("https://tv.apple.com/search"));
+        assert_eq!(
+            Page::Search.url(apple, Some("ted lasso")).as_deref(),
+            Some("https://tv.apple.com/search?term=ted%20lasso")
+        );
+        assert_eq!(Page::Home.url(Site::F1Tv, None).as_deref(), Some("https://f1tv.formula1.com/"));
+        assert_eq!(Page::Search.url(Site::F1Tv, Some("monaco")), None);
+        assert!(apple.searchable() && !Site::F1Tv.searchable());
+    }
+
+    #[test]
+    fn slugs_match_serde_and_the_unit_description() {
+        for site in Site::ALL {
+            let parsed: Site = serde_json::from_value(serde_json::json!(site.slug())).unwrap();
+            assert_eq!(parsed, site);
+            assert_eq!(description(site).strip_prefix("tv-browser: ").and_then(Site::from_slug), Some(site));
+        }
     }
 
     #[test]

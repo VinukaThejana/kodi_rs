@@ -83,13 +83,14 @@
       <header class="library-head">
         {#- Library and Search share the #media pane; data-pane on .app says which one it holds,
             and app.js reloads it when Kodi is switched on, so it stops saying "Kodi is off". -#}
-        <h1><span class="pane-library"><span class="when-kodi">Library</span><span class="when-browser">Apple TV</span></span><span class="pane-search">Search</span></h1>
+        <h1><span class="pane-library"><span class="when-kodi">Library</span><span class="when-browser" data-site-label>TV</span></span><span class="pane-search">Search</span></h1>
         <div class="segmented" role="tablist" aria-label="Library section">
           <button role="tab" aria-selected="true" data-segment hx-get="home" hx-target="#media">Home</button>
           <button role="tab" aria-selected="false" data-segment hx-get="movies" hx-target="#media">Movies</button>
           <button role="tab" aria-selected="false" data-segment hx-get="shows" hx-target="#media">TV Shows</button>
           <button role="tab" aria-selected="false" data-segment hx-get="addon/netflix" hx-target="#media" hx-indicator="#media">Netflix</button>
           <button role="tab" aria-selected="false" data-segment hx-get="browser/apple-tv" hx-target="#media">Apple TV</button>
+          <button role="tab" aria-selected="false" data-segment hx-get="browser/f1-tv" hx-target="#media">F1 TV</button>
         </div>
       </header>
       <div id="media">
@@ -103,7 +104,7 @@
 
   <nav class="tabbar" aria-label="Views">
     <button data-view="remote" aria-pressed="true"><svg><use href="#i-remote"/></svg><span>Remote</span></button>
-    <button data-view="library" aria-pressed="false"><svg><use href="#i-film"/></svg><span><span class="when-kodi">Library</span><span class="when-browser">Apple TV</span></span></button>
+    <button data-view="library" aria-pressed="false"><svg><use href="#i-film"/></svg><span><span class="when-kodi">Library</span><span class="when-browser" data-site-label>TV</span></span></button>
     <button data-view="search" aria-pressed="false"><svg><use href="#i-search"/></svg><span>Search</span></button>
   </nav>
 

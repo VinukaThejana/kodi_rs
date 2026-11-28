@@ -3,7 +3,10 @@
 use askama::Template;
 
 use crate::bluetooth::Headphones;
-use crate::browser::{self, Site};
+use crate::{
+    browser::{self, Site},
+    f1,
+};
 use crate::mpris::{self, Mpris};
 use crate::sound;
 use crate::listen;
@@ -147,13 +150,38 @@ fn netflix_cards(entries: Vec<DirEntry>) -> Vec<AddonItem> {
         .collect()
 }
 
-/// The library's Apple TV segment: Apple TV+ plays in a browser on the TV, not in Kodi.
+/// A browser site's segment of the library (Apple TV, F1 TV): they play in a browser on the TV,
+/// not in Kodi.
 #[derive(Template)]
 #[template(path = "browser.html")]
 pub struct BrowserPage {
     pub site: Site,
     /// The browser is on the TV already.
     pub open: bool,
+}
+
+/// The F1 TV segment: the race weekend, quick actions, and a slot that polls the live board.
+#[derive(Template)]
+#[template(path = "f1.html")]
+pub struct F1Page {
+    /// F1 TV is on the TV already.
+    pub open: bool,
+    /// `None` between seasons, or when the calendar couldn't be read.
+    pub weekend: Option<f1::WeekendView>,
+}
+
+/// Home's row of what's live on F1 TV, or starts soon (`f1::OnAir`).
+#[derive(Template)]
+#[template(path = "f1-on-air.html")]
+pub struct F1OnAir {
+    pub items: Vec<f1::OnAir>,
+}
+
+/// The F1 TV segment's live board (see `f1::Live`); `None` until the feed's first snapshot.
+#[derive(Template)]
+#[template(path = "f1-board.html")]
+pub struct F1Board {
+    pub board: Option<f1::Board>,
 }
 
 /// The Search tab while the browser is open (see `routes::browser_search`).
@@ -339,12 +367,14 @@ pub struct AudioSheet {
 
 pub struct Status {
     pub online: bool,
-    /// The browser is on the TV in Kodi's place (see `browser`).
-    pub browser: bool,
+    /// The site the browser has on the TV in Kodi's place (see `browser`).
+    pub browser: Option<Site>,
     /// Kodi is running but its API doesn't answer, so the remote can't control it.
     pub unreachable: bool,
     pub muted: bool,
     pub now: Option<NowPlaying>,
+    /// Live timing under the now-playing card, while F1 TV plays during a live session.
+    pub f1: Option<f1::Strip>,
 }
 
 pub struct NowPlaying {
@@ -360,6 +390,8 @@ pub struct NowPlaying {
     pub position: u64,
     pub duration: u64,
     pub paused: bool,
+    /// A live stream: the card says Live instead of times, with no scrub bar or skips.
+    pub live: bool,
 }
 
 pub struct MovieCard {
@@ -413,21 +445,27 @@ pub struct Choice {
 
 impl Status {
     /// Asks Kodi what it's doing, or while the browser is open, what the browser plays (over
-    /// MPRIS). Any failure other than "offline" is shown as idle.
-    pub async fn load(kodi: &Kodi, mpris: &Mpris) -> Self {
+    /// MPRIS), with F1's live timing while F1 TV plays. Any failure other than "offline" is
+    /// shown as idle.
+    pub async fn load(kodi: &Kodi, mpris: &Mpris, f1: &f1::F1) -> Self {
         let playback = match kodi.playback().await {
             Ok(p) => p,
             Err(KodiError::Offline) => {
-                if browser::is_open().await {
+                if let Some(site) = browser::open_site().await {
                     let playing = mpris.playing().await.unwrap_or_else(|e| {
                         tracing::warn!("reading the browser's playback: {e}");
                         None
                     });
-                    let now = playing.map(NowPlaying::from_browser);
-                    return Self { online: false, browser: true, unreachable: false, muted: false, now };
+                    let now = playing.map(|p| NowPlaying::from_browser(site, p));
+                    // Asking for the board keeps the feed connected while F1 TV plays.
+                    let f1 = (site == Site::F1Tv && now.is_some())
+                        .then(|| f1.live.board(jiff::Timestamp::now()))
+                        .flatten()
+                        .and_then(|board| board.strip());
+                    return Self { online: false, browser: Some(site), unreachable: false, muted: false, now, f1 };
                 }
                 let unreachable = kodi::process_running().await;
-                return Self { online: false, browser: false, unreachable, muted: false, now: None };
+                return Self { online: false, browser: None, unreachable, muted: false, now: None, f1: None };
             }
             Err(e) => {
                 tracing::warn!("reading playback: {e}");
@@ -435,13 +473,18 @@ impl Status {
             }
         };
         let muted = kodi.volume().await.map(|v| v.muted).unwrap_or(false);
-        Self { online: true, browser: false, unreachable: false, muted, now: playback.map(NowPlaying::from) }
+        Self { online: true, browser: None, unreachable: false, muted, now: playback.map(NowPlaying::from), f1: None }
+    }
+
+    /// Whether the browser is on the TV rather than Kodi.
+    pub fn in_browser(&self) -> bool {
+        self.browser.is_some()
     }
 
     /// Value for the `data-state` attribute that CSS and the media controls key off. In the
     /// browser it's "playing"/"paused" while the page plays something, else "browser".
     pub fn state(&self) -> &'static str {
-        if self.browser {
+        if self.in_browser() {
             return match &self.now {
                 None => "browser",
                 Some(n) if n.paused => "paused",
@@ -461,20 +504,31 @@ impl Status {
 impl NowPlaying {
     /// The browser's media session. Its artwork is a file Chrome writes, served by
     /// `/browser/art`; the file's name changes with the artwork, so it versions the URL.
-    fn from_browser(p: mpris::Playing) -> Self {
-        let art = p.art_file.as_deref().map(|f| format!("browser/art?v={}", percent_encode(f.rsplit('/').next().unwrap_or(f))));
+    /// What `site` plays; a page that gives no title is shown by the site's name. F1 TV gives
+    /// Chrome nothing but its tab title, so its card is read from that, with the remote's own
+    /// tile (`/f1/art`) in place of Chrome's logo.
+    fn from_browser(site: Site, p: mpris::Playing) -> Self {
+        let (title, subtitle, art) = if site == Site::F1Tv {
+            let f1 = f1::playing(&p.title);
+            (f1.title, site.name().to_owned(), Some(format!("f1/art?session={}", percent_encode(&f1.session))))
+        } else {
+            let art = p.art_file.as_deref().map(|f| format!("browser/art?v={}", percent_encode(f.rsplit('/').next().unwrap_or(f))));
+            (if p.title.is_empty() { site.name().to_owned() } else { p.title }, p.subtitle, art)
+        };
         let (elapsed, total) = (p.position as u64, p.duration as u64);
+        let percent = if p.duration > 0.0 { (p.position / p.duration * 100.0).clamp(0.0, 100.0) } else { 0.0 };
         Self {
             poster: art.clone(),
             backdrop: art,
-            title: p.title,
-            subtitle: p.subtitle,
-            elapsed: clock(elapsed),
-            remaining: format!("-{}", clock(total.saturating_sub(elapsed))),
-            percent: format!("{:.2}", (p.position / p.duration * 100.0).clamp(0.0, 100.0)),
+            title,
+            subtitle,
+            elapsed: if p.live { String::new() } else { clock(elapsed) },
+            remaining: if p.live { String::new() } else { format!("-{}", clock(total.saturating_sub(elapsed))) },
+            percent: format!("{percent:.2}"),
             position: elapsed.min(total),
             duration: total,
             paused: p.paused,
+            live: p.live,
         }
     }
 }
@@ -499,6 +553,7 @@ impl From<Playback> for NowPlaying {
             position: elapsed.min(total),
             duration: total,
             paused: props.speed == 0,
+            live: false,
         }
     }
 }
