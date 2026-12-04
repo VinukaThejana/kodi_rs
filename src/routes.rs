@@ -15,20 +15,21 @@ use axum::{
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::process::Command;
 
 use crate::{
+    appletv::AppleTv,
     bluetooth::{Address, Bluetooth, BluetoothError},
-    browser::{self, BrowserError, Button, Input, Key, Page, Site},
+    browser::{self, Button, Input, Key, Page, Site},
+    control::{self, AppError, Percent, Result, Seconds},
     f1::{self, F1},
-    kodi::{self, Kodi, KodiError, NavKey, Subtitle, Volume, VolumeStep},
+    kodi::{Kodi, KodiError, NavKey, Subtitle, Volume, VolumeStep},
     link::{Link, Start},
-    listen::{self, Listen, ListenError},
+    listen::{self, Listen},
     mpris::{Mpris, MprisError},
-    sound::{self, SoundError},
+    sound,
     views::{
         AddonPage, AudioSheet, BrowserPage, BrowserSearch, Choice, F1Board, F1OnAir, F1Page, HomePage, IndexPage, MovieCard, MoviesFragment, Row, RowFragment, SearchPage,
-        Service, ShowCard, ShowPage, ShowsFragment, Status, StatusFragment, tmdb_search_path,
+        Service, ShowCard, ShowPage, ShowsFragment, Status, StatusFragment,
     },
 };
 
@@ -42,6 +43,7 @@ pub struct AppState {
     pub input: Input,
     pub mpris: Mpris,
     pub f1: F1,
+    pub apple_tv: AppleTv,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -82,6 +84,7 @@ pub fn router(state: AppState) -> Router {
         .route("/browser/art", get(browser_art))
         .route("/browser/search", get(browser_search))
         .route("/browser/go", post(browser_go))
+        .route("/browser/page", post(open_page))
         .route("/browser/{site}", get(browser_page))
         .route("/browser/open", post(open_browser))
         .route("/browser/close", post(close_browser))
@@ -113,38 +116,6 @@ async fn log_actions(req: Request, next: Next) -> Response {
     res
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum AppError {
-    #[error(transparent)]
-    Kodi(#[from] KodiError),
-    #[error(transparent)]
-    Render(#[from] askama::Error),
-    #[error("{0}")]
-    Launch(String),
-    #[error(transparent)]
-    Listen(ListenError),
-    #[error(transparent)]
-    Bluetooth(#[from] BluetoothError),
-    #[error(transparent)]
-    Browser(#[from] BrowserError),
-    #[error(transparent)]
-    Mpris(#[from] MprisError),
-    #[error(transparent)]
-    Sound(#[from] SoundError),
-    #[error("not a path in the {0} add-on")]
-    ForeignPath(&'static str),
-    #[error("That isn't a YouTube link or a direct video link")]
-    NotPlayable,
-}
-
-impl From<ListenError> for AppError {
-    fn from(e: ListenError) -> Self {
-        match e {
-            ListenError::Kodi(e) => Self::Kodi(e),
-            other => Self::Listen(other),
-        }
-    }
-}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
@@ -162,16 +133,9 @@ impl IntoResponse for AppError {
             Self::Render(_) | Self::Launch(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         tracing::warn!("{self}");
-        let message = match self {
-            Self::Kodi(KodiError::Rpc { message, .. }) => message,
-            Self::Kodi(KodiError::Http(_)) => "Kodi didn't respond".to_owned(),
-            other => other.to_string(),
-        };
-        (status, message).into_response()
+        (status, self.user_message()).into_response()
     }
 }
-
-type Result<T, E = AppError> = std::result::Result<T, E>;
 
 fn render(t: impl Template) -> Result<Html<String>> {
     Ok(Html(t.render()?))
@@ -276,21 +240,14 @@ struct SearchQuery {
     q: Option<String>,
 }
 
-/// The Search segment: the bare field, or TMDb's movies and shows matching `q`, both
-/// searched at once.
-async fn search(State(kodi): State<Kodi>, Query(q): Query<SearchQuery>) -> Result<Html<String>> {
+/// The Search segment: the bare field, or what Netflix, Apple TV and F1 TV have for `q`.
+async fn search(State(app): State<AppState>, Query(q): Query<SearchQuery>) -> Result<Html<String>> {
     let query = q.q.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty());
     let Some(query) = query else {
-        return render(SearchPage::blank(kodi.is_online().await));
+        return render(SearchPage::blank());
     };
-    let (movies_path, shows_path) = (tmdb_search_path("movie", &query), tmdb_search_path("tv", &query));
-    let results = tokio::try_join!(kodi.directory(&movies_path), kodi.directory(&shows_path));
-    let page = match results {
-        Ok((movies, shows)) => SearchPage::new(query, movies, shows),
-        Err(KodiError::Offline) => SearchPage::blank(false),
-        Err(e) => return Err(e.into()),
-    };
-    render(page)
+    let found = control::search(&app, &query).await;
+    render(SearchPage::new(query, found))
 }
 
 #[derive(Deserialize)]
@@ -363,41 +320,14 @@ async fn send_text(State(app): State<AppState>, Form(f): Form<TextForm>) -> Resu
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// In the browser: the page's media session over MPRIS, or Space when it has none (a page
-/// whose player hasn't started).
 async fn play_pause(State(app): State<AppState>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        match app.mpris.play_pause().await {
-            Err(MprisError::NoPlayer) => app.input.press(Key::Space)?,
-            other => other?,
-        }
-        return Ok(refreshed());
-    }
-    let kodi = app.kodi;
-    kodi.play_pause().await?;
+    control::play_pause(&app).await?;
     Ok(refreshed())
 }
 
 async fn stop(State(app): State<AppState>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        app.mpris.stop().await?;
-        return Ok(refreshed());
-    }
-    app.kodi.stop().await?;
+    control::stop(&app).await?;
     Ok(refreshed())
-}
-
-/// A relative jump, capped at ten minutes either way.
-#[derive(Deserialize)]
-#[serde(try_from = "i64")]
-struct Seconds(i64);
-
-impl TryFrom<i64> for Seconds {
-    type Error = &'static str;
-
-    fn try_from(n: i64) -> Result<Self, Self::Error> {
-        if (-600..=600).contains(&n) { Ok(Self(n)) } else { Err("skip must be within ±600 seconds") }
-    }
 }
 
 #[derive(Deserialize)]
@@ -406,24 +336,8 @@ struct SkipForm {
 }
 
 async fn skip(State(app): State<AppState>, Form(f): Form<SkipForm>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        app.mpris.skip(f.seconds.0).await?;
-        return Ok(refreshed());
-    }
-    app.kodi.skip(f.seconds.0).await?;
+    control::skip(&app, f.seconds).await?;
     Ok(refreshed())
-}
-
-#[derive(Deserialize)]
-#[serde(try_from = "f64")]
-struct Percent(f64);
-
-impl TryFrom<f64> for Percent {
-    type Error = &'static str;
-
-    fn try_from(n: f64) -> Result<Self, Self::Error> {
-        if (0.0..=100.0).contains(&n) { Ok(Self(n)) } else { Err("percent must be within 0–100") }
-    }
 }
 
 #[derive(Deserialize)]
@@ -432,43 +346,22 @@ struct SeekForm {
 }
 
 async fn seek(State(app): State<AppState>, Form(f): Form<SeekForm>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        app.mpris.seek_to(f.percent.0).await?;
-        return Ok(refreshed());
-    }
-    app.kodi.seek_to(f.percent.0).await?;
+    control::seek(&app, f.percent).await?;
     Ok(refreshed())
 }
 
 async fn volume(State(kodi): State<Kodi>, Path(step): Path<VolumeStep>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        return Ok(volume_hud(browser::step_volume(step).await?));
-    }
-    Ok(volume_hud(kodi.step_volume(step).await?))
+    Ok(volume_hud(control::step_volume(&kodi, step).await?))
 }
 
 async fn mute(State(kodi): State<Kodi>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        return Ok(volume_hud(browser::toggle_mute().await?));
-    }
-    Ok(volume_hud(kodi.toggle_mute().await?))
+    Ok(volume_hud(control::toggle_mute(&kodi).await?))
 }
 
 async fn audio(State(app): State<AppState>) -> Result<Html<String>> {
-    render(load_sheet(&app).await?)
+    render(control::audio_sheet(&app).await?)
 }
 
-/// The audio sheet as it stands. Bluetooth trouble only hides the headphones rows.
-async fn load_sheet(app: &AppState) -> Result<AudioSheet> {
-    let headphones = app.bluetooth.headphones().await.unwrap_or_else(|e| {
-        tracing::debug!("listing Bluetooth headphones: {e}");
-        vec![]
-    });
-    if browser::is_open().await {
-        return Ok(AudioSheet::load_browser(headphones).await?);
-    }
-    Ok(AudioSheet::load(&app.kodi, app.listen.sync_earlier_ms(), app.listen.sync_auto(), headphones).await?)
-}
 
 #[derive(Deserialize)]
 struct TrackForm {
@@ -479,13 +372,13 @@ struct TrackForm {
 /// switches asynchronously (~0.5s), so an immediate re-read still shows the old selection.
 /// Gives up after ~1.5s and renders whatever Kodi reports.
 async fn sheet_once(app: &AppState, applied: impl Fn(&AudioSheet) -> bool) -> Result<Html<String>> {
-    let mut sheet = load_sheet(app).await?;
+    let mut sheet = control::audio_sheet(app).await?;
     for _ in 0..10 {
         if applied(&sheet) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
-        sheet = load_sheet(app).await?;
+        sheet = control::audio_sheet(app).await?;
     }
     render(sheet)
 }
@@ -521,15 +414,8 @@ struct OutputForm {
     value: String,
 }
 
-/// Kodi's output, or in the browser the system's default output, which Chrome plays to.
 async fn set_output(State(app): State<AppState>, Form(f): Form<OutputForm>) -> Result<Html<String>> {
-    if browser::is_open().await {
-        sound::set_output(&f.value).await?;
-        return sheet_once(&app, |s| is_selected(&s.outputs, &f.value)).await;
-    }
-    app.kodi.set_audio_output(&f.value).await?;
-    // Picking "System Default" must cancel switching back to headphones; see `switch_back`.
-    app.bluetooth.remember_choice(&f.value);
+    control::set_output(&app, &f.value).await?;
     sheet_once(&app, |s| is_selected(&s.outputs, &f.value)).await
 }
 
@@ -538,56 +424,9 @@ struct HeadphonesForm {
     address: Address,
 }
 
-/// Connects paired Bluetooth headphones (taking them from e.g. a phone) and switches Kodi's
-/// sound to them once Kodi lists their output. Kodi's sound returns to them if they drop out
-/// (see [`Bluetooth::switch_back`]).
 async fn connect_headphones(State(app): State<AppState>, Form(f): Form<HeadphonesForm>) -> Result<Html<String>> {
-    let name = app.bluetooth.connect(&f.address).await?;
-    if browser::is_open().await {
-        let Some(output) = wait_for_system_output(&f.address, Duration::from_secs(10)).await? else {
-            return Err(BluetoothError::NoOutput(name).into());
-        };
-        sound::set_output(&output).await?;
-        return sheet_once(&app, |s| is_selected(&s.outputs, &output)).await;
-    }
-    let Some(output) = wait_for_output(&app.kodi, &f.address, Duration::from_secs(10)).await? else {
-        return Err(BluetoothError::NotInKodi(name).into());
-    };
-    app.kodi.set_audio_output(&output).await?;
+    let output = control::connect_headphones(&app, &f.address).await?;
     sheet_once(&app, |s| is_selected(&s.outputs, &output)).await
-}
-
-/// [`wait_for_output`] for the system's outputs, which browser mode uses.
-async fn wait_for_system_output(address: &Address, timeout: Duration) -> Result<Option<String>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let outputs = sound::outputs().await?;
-        let found = outputs.options.iter().filter_map(|o| o.value.as_str()).find(|v| address.is_output(v));
-        if let Some(device) = found {
-            return Ok(Some(device.to_owned()));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// Polls Kodi's output list until the headphones' sink shows up (PipeWire adds it a moment
-/// after the Bluetooth connection), returning its Kodi device id, or `None` after `timeout`.
-async fn wait_for_output(kodi: &Kodi, address: &Address, timeout: Duration) -> Result<Option<String>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let outputs = kodi.audio_outputs().await?;
-        let found = outputs.options.iter().filter_map(|o| o.value.as_str()).find(|v| address.is_output(v));
-        if let Some(device) = found {
-            return Ok(Some(device.to_owned()));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
 }
 
 /// Routes Kodi's sound into the stream; the page connects to it via [`listen_offer`].
@@ -625,13 +464,13 @@ async fn listen_sync(State(app): State<AppState>, Form(f): Form<SyncForm>) -> Re
     if let Err(e) = app.listen.apply_sync(&app.kodi).await {
         tracing::debug!("applying sync now: {e}");
     }
-    render(load_sheet(&app).await?)
+    render(control::audio_sheet(&app).await?)
 }
 
 /// Hands Sync back to auto: it follows the listener's measured delay again.
 async fn listen_sync_auto(State(app): State<AppState>) -> Result<Html<String>> {
     app.listen.set_sync_auto(true);
-    render(load_sheet(&app).await?)
+    render(control::audio_sheet(&app).await?)
 }
 
 #[derive(Deserialize)]
@@ -664,43 +503,13 @@ async fn listen_offer(State(listen): State<Listen>, offer: String) -> Result<Str
     Ok(listen.answer(offer).await?)
 }
 
-/// Starts Kodi fullscreen on the TV as a transient systemd user unit, then waits for its API.
-///
-/// Refuses when a Kodi process already exists: a second instance can't get the screen or
-/// the API port, and would only leave a hidden copy for the remote to talk to. Runs `kodi`
-/// rather than `kodi-standalone` (see [`kodi::LAUNCH`]).
 async fn launch(State(kodi): State<Kodi>) -> Result<impl IntoResponse> {
-    if !kodi.is_online().await {
-        if kodi::process_running().await {
-            return Err(AppError::Launch(
-                "Kodi is already running but its remote control isn't reachable. Restart Kodi on the TV.".into(),
-            ));
-        }
-        let out = Command::new("systemd-run")
-            .args(["--user", "--unit=kodi", "--collect", "--quiet"])
-            .args(kodi::LAUNCH)
-            .output()
-            .await
-            .map_err(|e| AppError::Launch(format!("couldn't start Kodi: {e}")))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(AppError::Launch(format!("couldn't start Kodi: {}", stderr.trim())));
-        }
-        if !wait_until(&kodi, true, Duration::from_secs(20)).await {
-            return Err(AppError::Launch("Kodi didn't come up within 20 seconds".into()));
-        }
-    }
+    control::turn_on(&kodi).await?;
     Ok((StatusCode::NO_CONTENT, [("HX-Trigger", "refresh, launched")]))
 }
 
-/// Turns the TV app off: Kodi, or the browser without bringing Kodi back.
 async fn quit(State(kodi): State<Kodi>) -> Result<impl IntoResponse> {
-    if browser::is_open().await {
-        browser::close(true).await?;
-        return Ok(refreshed());
-    }
-    kodi.quit().await?;
-    wait_until(&kodi, false, Duration::from_secs(8)).await;
+    control::turn_off(&kodi).await?;
     Ok(refreshed())
 }
 
@@ -724,13 +533,8 @@ struct GoForm {
     term: Option<String>,
 }
 
-/// Opens one of the open site's pages in the browser (a search, with `term`). A page the site
-/// doesn't have, like F1 TV's search, leaves the TV where it is.
 async fn browser_go(State(input): State<Input>, Form(f): Form<GoForm>) -> Result<impl IntoResponse> {
-    let Some(site) = browser::open_site().await else { return Ok(refreshed()) };
-    if let Some(url) = f.page.url(site, f.term.as_deref()) {
-        input.navigate(&url)?;
-    }
+    control::go(&input, f.page, f.term.as_deref()).await?;
     Ok(refreshed())
 }
 
@@ -757,30 +561,25 @@ async fn f1_on_air(State(f1): State<F1>) -> Result<Html<String>> {
 }
 
 #[derive(Deserialize)]
+struct PageQuery {
+    site: Site,
+    path: String,
+}
+
+/// Opens a site's title from Search on the TV, in Kodi's place.
+async fn open_page(State(app): State<AppState>, Query(q): Query<PageQuery>) -> Result<impl IntoResponse> {
+    control::open_page(&app, q.site, &q.path).await?;
+    Ok(refreshed())
+}
+
+#[derive(Deserialize)]
 struct WatchForm {
     id: u64,
 }
 
-/// Opens an F1 TV stream from Home's row on the TV: F1 TV goes straight to it if it's open;
-/// otherwise Kodi, or another site, closes and F1 TV opens on it.
+/// Opens an F1 TV stream from Home's row on the TV.
 async fn f1_watch(State(app): State<AppState>, Form(f): Form<WatchForm>) -> Result<impl IntoResponse> {
-    let Some(url) = app.f1.player_url(f.id).await else {
-        return Err(AppError::Launch("F1 TV doesn't list that stream any more".into()));
-    };
-    match browser::open_site().await {
-        Some(Site::F1Tv) => app.input.navigate(&url)?,
-        Some(_) => {
-            browser::close(true).await?;
-            if !browser::closed_within(Duration::from_secs(8)).await {
-                return Err(AppError::Launch("the browser didn't close, so F1 TV can't open".into()));
-            }
-            browser::open(Site::F1Tv, Some(&url)).await?;
-        }
-        None => {
-            close_kodi(&app.kodi).await?;
-            browser::open(Site::F1Tv, Some(&url)).await?;
-        }
-    }
+    control::watch_f1(&app, f.id).await?;
     Ok(refreshed())
 }
 
@@ -806,44 +605,14 @@ struct SiteForm {
     site: Site,
 }
 
-/// Closes Kodi and opens `site` full screen on the TV in its place.
 async fn open_browser(State(kodi): State<Kodi>, Form(f): Form<SiteForm>) -> Result<impl IntoResponse> {
-    if !browser::is_open().await {
-        close_kodi(&kodi).await?;
-        browser::open(f.site, None).await?;
-    }
+    control::open_site(&kodi, f.site).await?;
     Ok(refreshed())
 }
 
-/// Closes the browser; its unit starts Kodi again, which this waits for like `/kodi/launch`.
 async fn close_browser(State(kodi): State<Kodi>) -> Result<impl IntoResponse> {
-    browser::close(false).await?;
-    if !wait_until(&kodi, true, Duration::from_secs(25)).await {
-        return Err(AppError::Launch("Kodi didn't come back within 25 seconds".into()));
-    }
+    control::back_to_kodi(&kodi).await?;
     Ok((StatusCode::NO_CONTENT, [("HX-Trigger", "refresh, launched")]))
-}
-
-/// Quits Kodi and waits for its process to go, since the browser needs the screen. Kodi can
-/// hang at "Stopping all" on add-on threads after it has saved its settings; then its unit is
-/// stopped.
-async fn close_kodi(kodi: &Kodi) -> Result<()> {
-    if kodi.is_online().await {
-        kodi.quit().await?;
-    }
-    let gone = || async {
-        while kodi::process_running().await {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-    };
-    if tokio::time::timeout(Duration::from_secs(12), gone()).await.is_err() {
-        tracing::warn!("Kodi didn't exit; stopping its unit");
-        let _ = Command::new("systemctl").args(["--user", "stop", "kodi"]).status().await;
-        if tokio::time::timeout(Duration::from_secs(5), gone()).await.is_err() {
-            return Err(AppError::Launch("Kodi is still running on the TV, so the browser can't open".into()));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -873,16 +642,6 @@ struct ClickForm {
 async fn pointer_click(State(input): State<Input>, Form(f): Form<ClickForm>) -> Result<StatusCode> {
     input.click(f.button)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Polls until Kodi's online state matches `online`; returns whether it did before `timeout`.
-async fn wait_until(kodi: &Kodi, online: bool, timeout: Duration) -> bool {
-    let poll = async {
-        while kodi.is_online().await != online {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-    };
-    tokio::time::timeout(timeout, poll).await.is_ok()
 }
 
 #[derive(Deserialize)]

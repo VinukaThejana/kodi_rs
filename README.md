@@ -14,6 +14,9 @@ and it behaves like an app.
   **Home** has the rows of Kodi's home screen: Netflix's Continue Watching, My List,
   Trending Now and Recently Added, plus the library's in-progress and new movies and shows.
   A Netflix row appears only while that list is on the profile's Netflix home page.
+- **Search**: one search across Netflix, Apple TV and F1 TV. Netflix titles play in Kodi;
+  Apple TV titles and F1 TV sessions open in the browser on the TV (see
+  [Search](#search)).
 - **Audio menu**: switch audio track, subtitles and sound output (TV, speakers, …).
   Paired Bluetooth headphones are listed even when they aren't connected (say your
   phone has the AirPods); tapping one connects it and moves Kodi's sound there. Pair
@@ -28,6 +31,9 @@ and it behaves like an app.
   Apple TV and F1 TV tabs open tv.apple.com or f1tv.formula1.com full screen on the TV in
   Kodi's place, and the remote's pad becomes a trackpad (see
   [Apple TV in the browser](#apple-tv-in-the-browser)).
+- **An MCP endpoint for AI agents**: Claude Code or Claude Desktop on the same machine can
+  search, play, pause, switch audio and subtitles, move the sound to headphones, and put
+  F1 TV or Apple TV on screen (see [AI agents (MCP)](#ai-agents-mcp)).
 
 It's a small Rust server ([Axum](https://github.com/tokio-rs/axum)) that renders HTML
 for [htmx](https://htmx.org) and talks to Kodi over its JSON-RPC API. Everything it
@@ -43,7 +49,8 @@ serves, including CSS, JavaScript and icons, is compiled into one binary.
 6. [Optional: Listen on this device](#5-optional-listen-on-this-device)
 7. [Turn On / Turn Off](#turn-on--turn-off)
 8. [Apple TV in the browser](#apple-tv-in-the-browser)
-9. [Using it](#using-it)
+9. [AI agents (MCP)](#ai-agents-mcp)
+10. [Using it](#using-it)
 10. [Configuration](#configuration)
 11. [Troubleshooting](#troubleshooting)
 12. [Security](#security)
@@ -260,9 +267,11 @@ systemd-run --user --unit=tv-browser --description="tv-browser: apple-tv" --coll
 
 The **F1 TV** tab does the same with f1tv.formula1.com, since F1 TV has no working Kodi
 add-on. The unit's description names the open site, and the remote follows it: the status
-card, the Library tab and the TV key all go to that site. F1 TV's search isn't a page the
-remote can open, so its Search tab says to use the site's menu with the pad. An F1 TV
-subscription is needed to watch, and F1 TV decides by country what it streams.
+card, the Library tab and the TV key all go to that site. While a site is open, the Search
+tab types into that site's own search on the TV (F1 TV's isn't a page the remote can open, so
+there it says to use the site's menu with the pad). The remote's [Search](#search) finds titles
+on both sites and opens them here. An F1 TV subscription is needed to watch, and F1 TV decides
+by country what it streams.
 
 The F1 TV tab also carries the race weekend and a live board (`src/f1.rs`):
 
@@ -312,6 +321,31 @@ sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
 
 The rule gives `/dev/uinput` to the `input` group, which your user is in for Turn On.
 
+## AI agents (MCP)
+
+`/mcp` is an [MCP](https://modelcontextprotocol.io) server (Streamable HTTP) with the
+remote's controls as tools, so an agent can run the TV. Add it to Claude Code with:
+
+```sh
+claude mcp add --transport http kodi http://127.0.0.1:8090/mcp
+```
+
+The tools: `now_playing`; `search`, `home_row` and `list` to find titles; `play`,
+`pause_resume`, `stop`, `skip`, `seek`, `volume` and `press` (Kodi's arrow and OK keys);
+`audio_options`, `set_audio_track`, `set_subtitles`, `set_audio_output` and
+`connect_headphones`; `f1_schedule` and `watch_f1`; `open_apple_tv`, `back_to_kodi` and
+`tv` (on/off). `search` covers the library, Netflix, Apple TV and F1 TV (see
+[Search](#search)). Titles are addressed by ids the tools hand out, which only lead into the
+library, the Netflix add-on, or pages of Apple TV and F1 TV.
+
+Deliberately missing: the browser's pointer, clicks and typing; signing in, profiles,
+purchases; Kodi's settings and files. So an agent can open an Apple TV title's page, but
+starting it there is left to you; an F1 TV session starts on its own.
+
+`/mcp` only answers this machine (see [Security](#security)). Every call is logged:
+`journalctl --user -u kodi-remote | grep mcp`. When Netflix has no match for a search,
+the Netflix add-on shows a brief "No results" notification on the TV.
+
 ## Using it
 
 **Touch surface**: tap the centre to select, tap an edge to move, or swipe. A long
@@ -337,6 +371,21 @@ on the lock screen and in macOS Now Playing.
 
 **Library links**: `…/#library` opens straight to the library and `…/#remote` to the
 remote. Handy for bookmarks.
+
+<a id="search"></a>**Search** looks in three places at once:
+
+- **Netflix**, through the Netflix add-on's own search, so every result is on Netflix and
+  plays in Kodi. It needs Kodi on. Netflix answers loosely, so a title it doesn't have
+  brings back related ones, and when it finds nothing the add-on shows a brief "No
+  results" on the TV.
+- **Apple TV**, through the catalogue API tv.apple.com's pages use (signed out, US
+  storefront). A title opens on its page in the browser, in Kodi's place; start it there
+  with the pad.
+- **F1 TV**, by race weekend: a weekend's name, country or circuit ("Qatar", "Abu Dhabi",
+  "Monza") finds it in F1 TV's public catalogue, and lists the weekend's page, then its
+  sessions (live, then replays), shows and highlights. Other words narrow the list
+  ("Qatar qualifying", "China sprint", "Abu Dhabi F2"). Only the current season. A session
+  opens in the browser and starts playing.
 
 **Play a link**: paste a YouTube link (video, Short, live stream or playlist) into the
 search bar and press Go; it plays on the TV through Kodi's YouTube add-on. A `t=` start
@@ -417,6 +466,10 @@ remote, and fine on a home network, but **don't expose these ports to the intern
 If you need remote access, put it behind a VPN (WireGuard, Tailscale) or an
 authenticating reverse proxy.
 
+`/mcp` is stricter: it refuses callers other than this machine, requests whose `Host`
+isn't loopback, and any request with an `Origin` header, so neither the network nor a
+web page in a browser can drive the TV through it.
+
 Kodi's password stays on the server in `~/.config/kodi-remote/env`; browsers never see
 it, because artwork is proxied through the remote.
 
@@ -428,6 +481,11 @@ src/
   kodi.rs     typed client for Kodi's JSON-RPC API and image endpoint
   views.rs    Askama templates' view models (Kodi data → what the page shows)
   routes.rs   HTTP routes: pages, htmx fragments, actions
+  control.rs  actions on the TV (Kodi or the browser), shared by routes and mcp
+  mcp.rs      the MCP endpoint's tools
+  target.rs   typed ids for what an item plays or lists
+  appletv.rs  Apple TV's catalogue search
+  f1.rs       F1 TV: the weekend, what's on, search, live timing
   listen.rs   "Listen on this device": go2rtc signalling, watchdog, Sync
 templates/    Askama HTML templates (htmx attributes live here)
 assets/       CSS, JS, vendored htmx 2.0.4 + idiomorph 0.7.3, icon

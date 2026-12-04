@@ -37,7 +37,8 @@ pub enum BrowserError {
 
 pub type Result<T> = std::result::Result<T, BrowserError>;
 
-/// The sites browser mode opens. Only these: the remote never opens an arbitrary URL.
+/// The sites browser mode opens. Only these: the remote never opens an arbitrary URL, only these
+/// sites' home pages and their own pages ([`Site::page_url`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Site {
@@ -46,7 +47,7 @@ pub enum Site {
 }
 
 impl Site {
-    const ALL: [Self; 2] = [Self::AppleTv, Self::F1Tv];
+    pub const ALL: [Self; 2] = [Self::AppleTv, Self::F1Tv];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -75,13 +76,37 @@ impl Site {
         Page::Search.url(self, None).is_some()
     }
 
-    fn from_slug(slug: &str) -> Option<Self> {
+    pub fn from_slug(slug: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.slug() == slug)
+    }
+
+    /// The URL of the site's page at `path`, as the site's catalogue names it
+    /// ("/us/show/ted-lasso/umc.cmc.…", "/detail/1000010453/2026-qatar-grand-prix?action=play").
+    /// `None` unless `path` is a plain path on the site, so a search result or an agent's id
+    /// can't send the browser anywhere else.
+    pub fn page_url(self, path: &str) -> Option<String> {
+        let plain = path.starts_with('/')
+            && !path.starts_with("//")
+            && !path.contains("..")
+            && path.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.?=&".contains(c));
+        plain.then(|| format!("{}{path}", self.url().trim_end_matches('/')))
     }
 }
 
-/// A page of the open site the remote sends the TV to. Only public pages: the remote doesn't
-/// read the sites' catalogues itself, it sends the TV where a site already lists things.
+/// A title in a site's catalogue, found by a search: the browser opens it at `path` (see
+/// [`Site::page_url`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiteTitle {
+    pub site: Site,
+    pub title: String,
+    /// "Show · 2020", "Replay · 1 h 58 min".
+    pub detail: String,
+    /// Landscape artwork, straight from the site's image server.
+    pub image: Option<String>,
+    pub path: String,
+}
+
+/// A page of the open site the remote sends the TV to, where the site lists things itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Page {
@@ -468,6 +493,17 @@ mod tests {
         assert_eq!(Page::Home.url(Site::F1Tv, None).as_deref(), Some("https://f1tv.formula1.com/"));
         assert_eq!(Page::Search.url(Site::F1Tv, Some("monaco")), None);
         assert!(apple.searchable() && !Site::F1Tv.searchable());
+    }
+
+    #[test]
+    fn page_urls_stay_on_the_site() {
+        assert_eq!(
+            Site::F1Tv.page_url("/detail/1000010453/2026-qatar-grand-prix?action=play").as_deref(),
+            Some("https://f1tv.formula1.com/detail/1000010453/2026-qatar-grand-prix?action=play")
+        );
+        for path in ["", "detail/1", "//evil.example/", "/../etc", "/x?u=https://evil.example", "/a b", "/@evil"] {
+            assert_eq!(Site::AppleTv.page_url(path), None, "{path}");
+        }
     }
 
     #[test]

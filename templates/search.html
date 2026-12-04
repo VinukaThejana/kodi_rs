@@ -1,46 +1,51 @@
-{% if !online %}
-<div class="empty">
-  <svg><use href="#i-power"/></svg>
-  <p>Kodi is off</p>
-  <span>Turn it on from the remote to search.</span>
-</div>
-{% else %}
 {#- The start of the add-on page trail (data-addon-home), so Back from a show returns here. -#}
 <div class="addon" data-addon-url="{{ url }}" data-addon-home>
   <form class="search-bar" role="search" hx-get="search" hx-target="#media" hx-indicator="#media">
     <svg><use href="#i-search"/></svg>
-    <input name="q" type="search" value="{{ query }}" placeholder="Movies, TV shows or a YouTube link" aria-label="Search movies and TV shows, or paste a link to play"
+    <input name="q" type="search" value="{{ query }}" placeholder="Netflix, Apple TV, F1 or a YouTube link" aria-label="Search Netflix, Apple TV and F1 TV, or paste a link to play"
            enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false"{% if query.is_empty() %} autofocus{% endif %}>
   </form>
 
   {% if query.is_empty() %}
-  <p class="search-note">Plays the title from Netflix. Paste a YouTube link to play it on the TV.</p>
+  <p class="search-note">Netflix titles play in Kodi; Apple TV and F1 TV open in the browser on the TV. Search F1 by race weekend, like “Qatar” or “Abu Dhabi qualifying”. Paste a YouTube link to play it on the TV.</p>
   {% else %}
-    {% if !movies.is_empty() %}
-    <h2 class="addon-title">Movies</h2>
+    {% if !netflix.is_empty() %}
+    <h2 class="addon-title">Netflix</h2>
     <ul class="grid grid-wide">
-      {% for t in movies %}
+      {% for t in netflix %}
       {% include "title-card.html" %}
       {% endfor %}
     </ul>
     {% endif %}
 
-    {% if !shows.is_empty() %}
-    <h2 class="addon-title">TV Shows</h2>
+    {% if !apple_tv.is_empty() %}
+    <h2 class="addon-title">Apple TV</h2>
     <ul class="grid grid-wide">
-      {% for t in shows %}
+      {% for t in apple_tv %}
       {% include "title-card.html" %}
       {% endfor %}
     </ul>
     {% endif %}
 
-    {% if movies.is_empty() && shows.is_empty() %}
+    {% if !f1_tv.is_empty() %}
+    <h2 class="addon-title">F1 TV</h2>
+    <ul class="grid grid-wide">
+      {% for t in f1_tv %}
+      {% include "title-card.html" %}
+      {% endfor %}
+    </ul>
+    {% endif %}
+
+    {% if !kodi_online %}
+    <p class="search-note">Netflix is searched through Kodi; turn Kodi on to search it too.</p>
+    {% endif %}
+
+    {% if is_empty() %}
     <div class="empty">
       <svg><use href="#i-search"/></svg>
       <p>No results</p>
-      <span>Nothing on TMDb matches “{{ query }}”.</span>
+      <span>Nothing on Netflix, Apple TV or F1 TV matches “{{ query }}”.</span>
     </div>
     {% endif %}
   {% endif %}
 </div>
-{% endif %}

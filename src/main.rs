@@ -1,4 +1,5 @@
-//! A web remote for Kodi: an Axum server rendering an htmx UI that drives Kodi over JSON-RPC.
+//! A web remote for Kodi: an Axum server rendering an htmx UI that drives Kodi over JSON-RPC,
+//! plus an MCP endpoint at `/mcp` that gives an agent the same controls (see `mcp`).
 //!
 //! Configuration (environment):
 //! - `KODI_PASSWORD` (required) — Kodi's web server password
@@ -7,18 +8,22 @@
 //! - `BIND` — defaults to `0.0.0.0:8090`
 //! - `GO2RTC_URL` — go2rtc's API for "Listen on this device"; defaults to `http://127.0.0.1:1984`
 
+mod appletv;
 mod bluetooth;
 mod browser;
+mod control;
 mod f1;
 mod kodi;
 mod link;
 mod listen;
+mod mcp;
 mod mpris;
 mod routes;
 mod sound;
+mod target;
 mod views;
 
-use std::{env, io::IsTerminal, path::PathBuf};
+use std::{env, io::IsTerminal, net::SocketAddr, path::PathBuf};
 
 use bluetooth::Bluetooth;
 use kodi::Kodi;
@@ -55,5 +60,9 @@ async fn main() -> std::io::Result<()> {
     let input = browser::Input::new();
     let mpris = mpris::Mpris::new().await;
     let f1 = f1::F1::new();
-    axum::serve(listener, routes::router(AppState { kodi, listen, bluetooth, input, mpris, f1 })).await
+    let apple_tv = appletv::AppleTv::new();
+    let state = AppState { kodi, listen, bluetooth, input, mpris, f1, apple_tv };
+    let app = routes::router(state.clone()).merge(mcp::router(state));
+    // Connection info lets `/mcp` refuse callers other than this machine.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
 }

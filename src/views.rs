@@ -4,12 +4,14 @@ use askama::Template;
 
 use crate::bluetooth::Headphones;
 use crate::{
-    browser::{self, Site},
+    browser::{self, Site, SiteTitle},
     f1,
 };
 use crate::mpris::{self, Mpris};
 use crate::sound;
 use crate::listen;
+use crate::target::Target;
+use crate::control;
 use crate::kodi::{
     self, AudioOutputs, AudioStream, DirEntry, Episode, FileType, Kodi, KodiError, Movie, Pick, Playback, Resume,
     SubtitleStream, TvShow, percent_encode,
@@ -47,7 +49,7 @@ pub struct RowFragment {
 
 /// A row of Kodi's home screen (Arctic Fuse, as set up on the TV), in the TV's order. The
 /// library rows run the same queries as the skin's smart playlists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Row {
     ContinueWatching,
@@ -218,23 +220,21 @@ pub struct ShowPage {
     pub seasons: Vec<Season>,
 }
 
-/// An add-on the remote browses through Kodi, using the add-on's own menus. `Search` is
-/// TMDb Helper, entered only through [`SearchPage`] results: it plays a title from Netflix
-/// using the player files in Kodi's userdata, and fails when Netflix doesn't have it.
+/// An add-on the remote browses through Kodi, using the add-on's own menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Service {
     Netflix,
     AppleTv,
-    Search,
 }
 
 impl Service {
+    pub const ALL: [Self; 2] = [Self::Netflix, Self::AppleTv];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Netflix => "Netflix",
             Self::AppleTv => "Apple TV",
-            Self::Search => "Search",
         }
     }
 
@@ -243,26 +243,22 @@ impl Service {
         match self {
             Self::Netflix => "netflix",
             Self::AppleTv => "appletv",
-            Self::Search => "search",
         }
     }
 
-    /// Where Back goes once the page trail is empty: the add-on's home, or the search page.
+    /// Where Back goes once the page trail is empty: the add-on's home.
     pub fn root(self) -> &'static str {
         match self {
             Self::Netflix => "addon/netflix",
             Self::AppleTv => "addon/appletv",
-            Self::Search => "search",
         }
     }
 
-    /// The add-on's top menu (for Netflix, the active profile's home). The remote never links
-    /// to TMDb Helper's own menu, but it is the safe default for a bare `addon/search`.
+    /// The add-on's top menu (for Netflix, the active profile's home).
     pub fn home(self) -> &'static str {
         match self {
             Self::Netflix => "plugin://plugin.video.netflix/directory/home/",
             Self::AppleTv => "plugin://plugin.video.appletv/",
-            Self::Search => TMDB_HELPER,
         }
     }
 
@@ -272,7 +268,6 @@ impl Service {
         let prefix = match self {
             Self::Netflix => "plugin://plugin.video.netflix/",
             Self::AppleTv => "plugin://plugin.video.appletv/",
-            Self::Search => TMDB_HELPER,
         };
         path.starts_with(prefix)
     }
@@ -282,7 +277,6 @@ impl Service {
         match self {
             Self::Netflix => &["/directory/search/", "/directory/exported/", "/directory/profiles/"],
             Self::AppleTv => &["action=search", "action=sign_out"],
-            Self::Search => &[],
         }
     }
 
@@ -291,24 +285,26 @@ impl Service {
     }
 }
 
-const TMDB_HELPER: &str = "plugin://plugin.video.themoviedb.helper/";
-
-/// TMDb Helper's search listing for `query`; `kind` is `movie` or `tv`.
-pub fn tmdb_search_path(kind: &str, query: &str) -> String {
-    format!("{TMDB_HELPER}?info=search&tmdb_type={kind}&query={}", percent_encode(query))
+/// The Netflix add-on's search listing for `query`. It doesn't add to the profile's search
+/// history, but when Netflix finds nothing the add-on shows "No results" on the TV.
+pub fn netflix_search_path(query: &str) -> String {
+    format!("plugin://plugin.video.netflix/directory/search/search/?query={}", percent_encode(query))
 }
 
-/// The library's Search segment: a search field and, once searched, TMDb's matching movies
-/// and shows. Its `data-addon-url` makes it the start of the page trail, so Back from a
-/// show's seasons returns to these results.
+/// The Search segment: a search field and, once searched, what Netflix, Apple TV and F1 TV
+/// have for it (see `control::search`). Netflix titles play in Kodi; Apple TV and F1 TV ones
+/// open in the browser. Its `data-addon-url` makes it the start of the page trail, so Back
+/// from a Netflix show's seasons returns to these results.
 #[derive(Template)]
 #[template(path = "search.html")]
 pub struct SearchPage {
-    pub online: bool,
     pub query: String,
     pub url: String,
-    pub movies: Vec<AddonItem>,
-    pub shows: Vec<AddonItem>,
+    /// Kodi was on to search Netflix.
+    pub kodi_online: bool,
+    pub netflix: Vec<AddonItem>,
+    pub apple_tv: Vec<AddonItem>,
+    pub f1_tv: Vec<AddonItem>,
 }
 
 /// One page of a streaming add-on, read through Kodi. Its entries are split by how they
@@ -338,6 +334,8 @@ pub struct AddonItem {
     /// Playable items post to this URL; folders load it into the library pane.
     pub href: String,
     pub plays: bool,
+    /// What `href` leads to, typed: the MCP endpoint hands it to the agent as an id.
+    pub target: Target,
 }
 
 #[derive(Template)]
@@ -707,23 +705,46 @@ impl AddonPage {
 }
 
 impl SearchPage {
-    /// The field alone, before anything is searched (or while Kodi is off).
-    pub fn blank(online: bool) -> Self {
-        Self { online, query: String::new(), url: "search".into(), movies: vec![], shows: vec![] }
+    /// The field alone, before anything is searched.
+    pub fn blank() -> Self {
+        Self {
+            query: String::new(),
+            url: "search".into(),
+            kodi_online: true,
+            netflix: vec![],
+            apple_tv: vec![],
+            f1_tv: vec![],
+        }
     }
 
-    /// Results of [`tmdb_search_path`] for movies and for shows. TMDb Helper appends a
-    /// "Next page" folder to each; the first page (20 of each) is plenty from a remote.
-    pub fn new(query: String, movies: Vec<DirEntry>, shows: Vec<DirEntry>) -> Self {
-        let keep = |entries: Vec<DirEntry>, kind: &str| -> Vec<AddonItem> {
-            entries.into_iter().filter(|e| e.kind == kind).map(|e| AddonItem::new(Service::Search, e)).collect()
-        };
+    pub fn new(query: String, found: control::Found) -> Self {
+        let cards = |titles: Vec<SiteTitle>| titles.into_iter().map(AddonItem::from).collect();
         Self {
-            online: true,
             url: format!("search?q={}", percent_encode(&query)),
             query,
-            movies: keep(movies, "movie"),
-            shows: keep(shows, "tvshow"),
+            kodi_online: found.kodi_online,
+            netflix: found.netflix,
+            apple_tv: cards(found.apple_tv),
+            f1_tv: cards(found.f1_tv),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.netflix.is_empty() && self.apple_tv.is_empty() && self.f1_tv.is_empty()
+    }
+}
+
+/// A site's title opens its page in the browser, in Kodi's place.
+impl From<SiteTitle> for AddonItem {
+    fn from(t: SiteTitle) -> Self {
+        Self {
+            href: format!("browser/page?site={}&path={}", t.site.slug(), percent_encode(&t.path)),
+            art: t.image,
+            progress: None,
+            plays: true,
+            target: Target::Page { site: t.site, path: t.path },
+            title: t.title,
+            detail: t.detail,
         }
     }
 }
@@ -731,6 +752,11 @@ impl SearchPage {
 impl AddonItem {
     fn new(service: Service, e: DirEntry) -> Self {
         let plays = e.filetype == FileType::File;
+        let target = if plays {
+            Target::AddonFile { service, path: e.file.clone() }
+        } else {
+            Target::AddonFolder { service, path: e.file.clone() }
+        };
         let detail = match (e.kind.as_str(), &e.resume) {
             ("episode", Some(r)) if r.total >= 60.0 => format!("{} min", (r.total / 60.0).round()),
             ("episode", _) => String::new(),
@@ -752,6 +778,7 @@ impl AddonItem {
             },
             detail,
             plays,
+            target,
         }
     }
 }
@@ -765,6 +792,7 @@ impl From<Movie> for AddonItem {
     fn from(m: Movie) -> Self {
         Self {
             href: format!("movies/{}/play", m.movieid),
+            target: Target::Movie(m.movieid),
             detail: year(m.year),
             art: wide_art(&m.art, &["landscape", "fanart", "poster"]),
             progress: resume_percent(m.resume.as_ref()),
@@ -778,6 +806,7 @@ impl From<TvShow> for AddonItem {
     fn from(s: TvShow) -> Self {
         Self {
             href: format!("shows/{}", s.tvshowid),
+            target: Target::Show(s.tvshowid),
             detail: year(s.year),
             art: wide_art(&s.art, &["landscape", "fanart", "poster"]),
             progress: None,
@@ -791,6 +820,7 @@ impl From<Episode> for AddonItem {
     fn from(e: Episode) -> Self {
         Self {
             href: format!("episodes/{}/play", e.episodeid),
+            target: Target::Episode(e.episodeid),
             detail: format!("S{} · E{}", e.season, e.episode),
             art: wide_art(&e.art, &["thumb", "tvshow.landscape", "tvshow.fanart"]),
             progress: resume_percent(e.resume.as_ref()),
@@ -1065,28 +1095,18 @@ mod tests {
     }
 
     #[test]
-    fn search_keeps_only_titles_and_plays_them_through_tmdb_helper() {
-        let movies = serde_json::from_value(json!([
-            { "label": "The Break-Up", "file": "plugin://plugin.video.themoviedb.helper/?info=play&tmdb_type=movie&tmdb_id=9767", "filetype": "file", "type": "movie", "year": 2006 },
-            { "label": "Next page", "file": "plugin://plugin.video.themoviedb.helper/?info=search&tmdb_type=movie&query=break&page=2", "filetype": "directory", "type": "unknown" },
-        ]))
-        .unwrap();
-        let shows = serde_json::from_value(json!([
-            { "label": "Severance", "file": "plugin://plugin.video.themoviedb.helper/?info=seasons&tmdb_type=tv&tmdb_id=95396", "filetype": "directory", "type": "tvshow" },
-        ]))
-        .unwrap();
-        let page = SearchPage::new("break up".into(), movies, shows);
+    fn site_titles_open_their_page_in_the_browser() {
+        let card = AddonItem::from(SiteTitle {
+            site: Site::F1Tv,
+            title: "2026 Qatar Grand Prix".into(),
+            detail: "Replay · 1 h 57 min".into(),
+            image: None,
+            path: "/detail/1000010453/2026-qatar-grand-prix?action=play".into(),
+        });
 
-        assert_eq!(page.url, "search?q=break%20up");
-        assert_eq!(titles(&page.movies), ["The Break-Up"]);
-        assert!(
-            page.movies[0].plays
-                && page.movies[0]
-                    .href
-                    .starts_with("addon/search/play?path=plugin%3A%2F%2Fplugin.video.themoviedb.helper")
-        );
-        assert_eq!(titles(&page.shows), ["Severance"]);
-        assert!(page.shows[0].href.starts_with("addon/search?path="));
+        assert!(card.plays);
+        assert_eq!(card.href, "browser/page?site=f1-tv&path=%2Fdetail%2F1000010453%2F2026-qatar-grand-prix%3Faction%3Dplay");
+        assert_eq!(card.target.to_string(), "f1-tv:/detail/1000010453/2026-qatar-grand-prix?action=play");
     }
 
     #[test]
@@ -1116,10 +1136,10 @@ mod tests {
     #[test]
     fn episodes_are_numbered_once() {
         let entries = serde_json::from_value(json!([
-            { "label": "1x01. Good News About Hell", "title": "Good News About Hell", "file": "plugin://plugin.video.themoviedb.helper/?info=play&tmdb_type=tv&tmdb_id=95396&season=1&episode=1", "filetype": "file", "type": "episode", "episode": 1 },
+            { "label": "1x01. Good News About Hell", "title": "Good News About Hell", "file": "plugin://plugin.video.netflix/play/episode/1/", "filetype": "file", "type": "episode", "episode": 1 },
         ]))
         .unwrap();
-        let page = AddonPage::new(Service::Search, Service::Search.home(), "Season 1".into(), false, entries);
+        let page = AddonPage::new(Service::Netflix, Service::Netflix.home(), "Season 1".into(), false, entries);
 
         assert_eq!(titles(&page.episodes), ["1. Good News About Hell"]);
     }

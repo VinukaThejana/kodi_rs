@@ -51,7 +51,7 @@ struct RpcErrorBody {
 }
 
 /// Directional and menu keys on the remote, mapped to Kodi's `Input.*` methods.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NavKey {
     Up,

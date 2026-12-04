@@ -1,6 +1,9 @@
-{#- One title in a card grid; included inside a `for t in …` loop over AddonItems. -#}
+{#- One title in a card grid; included inside a `for t in …` loop over AddonItems. A site's
+    title (Apple TV, F1 TV) opens in the browser, so it says that instead of "Playing". -#}
 <li>
-  {% if t.plays %}
+  {% if t.href.starts_with("browser/") %}
+  <button class="card" hx-post="{{ t.href }}" data-on-tv="Opening {{ t.title }} on the TV">
+  {% elif t.plays %}
   <button class="card" hx-post="{{ t.href }}" data-play="{{ t.title }}">
   {% else %}
   <button class="card" hx-get="{{ t.href }}" hx-target="#media" hx-indicator="#media">

@@ -4,6 +4,8 @@
 //!   read at most every few hours ([`F1::weekend`]).
 //! - What's on F1 TV now comes from its public home page API, with each stream's player link,
 //!   so Home can open a live race in one press ([`F1::on_air`]).
+//! - Search finds a weekend of the season by name, country or circuit in F1 TV's public
+//!   catalogue API, and lists that weekend's sessions and highlights ([`F1::search`]).
 //! - Live timing is F1's own feed, the one F1 TV and the F1 app draw from: SignalR Core over a
 //!   WebSocket at livetiming.formula1.com. Its timing topics need no login. The remote connects
 //!   only while someone looks at the board ([`Live::board`]) and lets go [`IDLE`] after the last
@@ -20,6 +22,8 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest, http::HeaderValue};
+
+use crate::browser::{Site, SiteTitle};
 
 const CALENDAR_URL: &str = "https://api.jolpi.ca/ergast/f1/current.json";
 const CALENDAR_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -51,6 +55,14 @@ const MESSAGES: usize = 6;
 /// F1 TV's home page as the web app reads it, public; it lists the weekend's streams.
 const F1TV_PAGE_URL: &str = "https://f1tv.formula1.com/2.0/R/ENG/WEB_DASH/ALL/PAGE/395/F1_TV_Pro_Annual/2";
 const F1TV: &str = "https://f1tv.formula1.com";
+/// F1 TV's catalogue as its pages filter it, public: the season's weekends, a weekend's videos.
+const F1TV_SEARCH_URL: &str = "https://f1tv.formula1.com/2.0/R/ENG/WEB_DASH/ALL/PAGE/SEARCH/VOD/F1_TV_Pro_Annual/2";
+/// Words in a search that name no weekend in particular.
+const NOISE: [&str; 6] = ["formula", "f1", "grand", "prix", "gp", "the"];
+/// Weekends a search lists at most ("united states" names three).
+const MEETINGS: usize = 3;
+/// The genres F1 TV gives a session's replay; shows have their own ("Pre-Race Show").
+const SESSIONS: [&str; 7] = ["Race", "Sprint", "Qualifying", "Sprint Qualifying", "Practice", "Full Race", "Full Session"];
 const ON_AIR_TTL: Duration = Duration::from_secs(60);
 /// How early Home lists a stream before it starts.
 const SOON: SignedDuration = SignedDuration::from_mins(30);
@@ -101,6 +113,7 @@ pub struct F1 {
     http: reqwest::Client,
     calendar: Arc<Cache<Vec<Weekend>>>,
     streams: Arc<Cache<Vec<Broadcast>>>,
+    meetings: Arc<Cache<Vec<Meeting>>>,
     pub live: Live,
 }
 
@@ -115,6 +128,7 @@ impl F1 {
             http: http.clone(),
             calendar: Arc::new(Cache::new(CALENDAR_TTL)),
             streams: Arc::new(Cache::new(ON_AIR_TTL)),
+            meetings: Arc::new(Cache::new(CALENDAR_TTL)),
             live: Live::new(http),
         }
     }
@@ -160,6 +174,189 @@ impl F1 {
         let streams = self.streams().await.ok()?;
         streams.iter().find(|b| b.id == id).map(Broadcast::url)
     }
+
+    /// What F1 TV has for the weekend `query` names ("qatar", "abu dhabi qualifying"): the
+    /// weekend's page, then its videos (see [`videos`]). Words that don't name the weekend
+    /// ("qualifying", "f2") narrow the videos, unless that would leave none. Only this season's
+    /// weekends; empty when none matches.
+    pub async fn search(&self, query: &str, now: Timestamp) -> reqwest::Result<Vec<SiteTitle>> {
+        let season = now.to_zoned_datetime(TimeZone::system()).year().to_string();
+        let fetch = async {
+            let filter = [("filter_objectSubtype", "Meeting"), ("filter_season", &season), ("filter_fetchAll", "Y")];
+            let page: Value = self.http.get(F1TV_SEARCH_URL).query(&filter).send().await?.error_for_status()?.json().await?;
+            Ok(Meeting::all(&page))
+        };
+        let meetings = self.meetings.get("F1 TV's weekends", fetch).await?;
+        let query = words(query);
+        let picked = Meeting::pick(&meetings, &query);
+        let pages = futures_util::future::try_join_all(picked.iter().map(|m| async {
+            let filter = [("filter_MeetingKey", m.key.as_str()), ("orderBy", "session_index"), ("sortOrder", "asc")];
+            let page: Value = self.http.get(F1TV_SEARCH_URL).query(&filter).send().await?.error_for_status()?.json().await?;
+            reqwest::Result::Ok(page)
+        }))
+        .await?;
+        let mut found = Vec::new();
+        for (meeting, page) in picked.iter().zip(&pages) {
+            let rest: Vec<&str> = query.iter().filter(|w| !meeting.words.contains(w)).map(String::as_str).collect();
+            found.push(meeting.title());
+            found.extend(videos(page, &rest));
+        }
+        Ok(found)
+    }
+}
+
+// ── Searching F1 TV ───────────────────────────────────────────────────────────────────────────
+
+/// A race weekend in F1 TV's catalogue.
+#[derive(Debug)]
+struct Meeting {
+    /// F1 TV's id for it, which filters its videos.
+    key: String,
+    /// "Qatar Grand Prix".
+    name: String,
+    /// "27 NOV - 29 NOV".
+    dates: String,
+    /// "2026-11-27T00:00:00+00:00", which sorts as text.
+    start: String,
+    /// Its own page on F1 TV, which lists the whole weekend.
+    path: String,
+    picture: String,
+    /// Its name, country, circuit and city, as search matches them (see [`words`]).
+    words: Vec<String>,
+}
+
+impl Meeting {
+    fn all(page: &Value) -> Vec<Self> {
+        items(&page["resultObj"]["containers"]).into_iter().filter_map(Self::from_item).collect()
+    }
+
+    fn from_item(item: &Value) -> Option<Self> {
+        let meta = &item["metadata"];
+        if meta["contentSubtype"].as_str()? != "MEETING" {
+            return None;
+        }
+        let emf = &meta["emfAttributes"];
+        let key = text(&emf["MeetingKey"]);
+        let path = items(&item["actions"]).into_iter().find_map(|a| a["href"].as_str())?;
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_digit()) || Site::F1Tv.page_url(path).is_none() {
+            return None;
+        }
+        let place = ["Meeting_Name", "Meeting_Country_Name", "Circuit_Short_Name", "Meeting_Location", "Circuit_Location"]
+            .map(|k| text(&emf[k]))
+            .join(" ");
+        Some(Self {
+            key,
+            name: text(&emf["Meeting_Name"]),
+            dates: text(&emf["Meeting_Display_Date"]),
+            start: text(&emf["Meeting_Start_Date"]),
+            path: path.to_owned(),
+            picture: picture(meta),
+            words: words(&place),
+        })
+    }
+
+    /// The weekends a search names: those matching the most of its words, newest first.
+    fn pick<'a>(meetings: &'a [Self], query: &[String]) -> Vec<&'a Self> {
+        let hits = |m: &Self| query.iter().filter(|w| m.words.contains(w)).count();
+        let best = meetings.iter().map(hits).max().unwrap_or(0);
+        if best == 0 {
+            return Vec::new();
+        }
+        let mut picked: Vec<&Self> = meetings.iter().filter(|m| hits(m) == best).collect();
+        picked.sort_by(|a, b| b.start.cmp(&a.start));
+        picked.truncate(MEETINGS);
+        picked
+    }
+
+    fn title(&self) -> SiteTitle {
+        SiteTitle {
+            site: Site::F1Tv,
+            title: self.name.clone(),
+            detail: format!("Weekend · {}", self.dates),
+            image: image_url(&self.picture),
+            path: self.path.clone(),
+        }
+    }
+}
+
+/// A weekend's videos worth watching (sessions live or replayed, shows, highlights; not press
+/// conferences), those whose title has every word of `narrow` if any do. Live sessions come
+/// first, then replayed sessions, shows and highlights; within each, F1 before other series,
+/// newest first, and F1 TV's own feed before alternatives added later (F1 Kids).
+fn videos(page: &Value, narrow: &[&str]) -> Vec<SiteTitle> {
+    struct Video {
+        /// Live, replayed session, show, highlights.
+        rank: u8,
+        formula1: bool,
+        start: i64,
+        id: u64,
+        /// The title's words, its genres ("Race", "Qualifying") and its series ("FORMULA 2").
+        words: Vec<String>,
+        title: SiteTitle,
+    }
+    let mut found: Vec<Video> = Vec::new();
+    for item in items(&page["resultObj"]["containers"]) {
+        let meta = &item["metadata"];
+        let kind = match meta["contentSubtype"].as_str() {
+            Some("LIVE") => "Live",
+            Some("REPLAY") => "Replay",
+            Some("HIGHLIGHTS" | "RACE HIGHLIGHTS" | "EXTENDED HIGHLIGHTS") => "Highlights",
+            _ => continue,
+        };
+        let Some(path) = items(&item["actions"]).into_iter().find_map(|a| a["href"].as_str()) else { continue };
+        if Site::F1Tv.page_url(path).is_none() {
+            continue;
+        }
+        let emf = &meta["emfAttributes"];
+        let series = text(&emf["Series"]);
+        let genres: Vec<String> = items(&meta["genres"]).into_iter().map(text).collect();
+        let rank = match kind {
+            "Live" => 0,
+            "Replay" if genres.iter().any(|g| SESSIONS.contains(&g.as_str())) => 1,
+            "Replay" => 2,
+            _ => 3,
+        };
+        let detail = match meta["duration"].as_i64() {
+            Some(secs) if kind != "Live" && secs > 0 => format!("{kind} · {}", countdown(SignedDuration::from_secs(secs))),
+            _ => kind.to_owned(),
+        };
+        let title = text(&meta["title"]);
+        found.push(Video {
+            rank,
+            formula1: series.is_empty() || series == "FORMULA 1",
+            start: emf["sessionStartDate"].as_i64().unwrap_or(0),
+            id: meta["contentId"].as_u64().unwrap_or(u64::MAX),
+            words: words(&format!("{title} {} {series}", genres.join(" "))),
+            title: SiteTitle { site: Site::F1Tv, title, detail, image: image_url(&picture(meta)), path: path.to_owned() },
+        });
+    }
+    let narrowed = |v: &Video| narrow.iter().all(|w| v.words.iter().any(|x| x == w));
+    if found.iter().any(narrowed) {
+        found.retain(narrowed);
+    }
+    found.sort_by_key(|v| (v.rank, !v.formula1, std::cmp::Reverse(v.start), v.id));
+    found.into_iter().map(|v| v.title).collect()
+}
+
+/// `text` as search compares it: lowercase words, without [`NOISE`].
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !NOISE.contains(w))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// F1 TV's image id for an item's artwork; empty if it has none. Some copies name a variant
+/// after the id: "1000010449-b893…/landscape_hero".
+fn picture(meta: &Value) -> String {
+    let picture = text(&meta["pictureUrl"]).split('/').next().unwrap_or_default().to_owned();
+    if picture.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { picture } else { String::new() }
+}
+
+/// The artwork for an image id, from F1 TV's image service; `None` if there's no id.
+fn image_url(picture: &str) -> Option<String> {
+    (!picture.is_empty()).then(|| format!("{F1TV}/image-resizer/image/{picture}?w=640&h=360&q=HI&o=L"))
 }
 
 // ── What's on F1 TV ───────────────────────────────────────────────────────────────────────────
@@ -234,8 +431,6 @@ impl Broadcast {
             Some(n) if !formula1 && !brief.starts_with(&format!("F{n} ")) => format!("F{n} {brief}"),
             _ => brief,
         };
-        // Some copies name a variant after the image id: "1000010449-b893…/landscape_hero".
-        let picture = text(&meta["pictureUrl"]).split('/').next().unwrap_or_default().to_owned();
         Some(Self {
             id: meta["contentId"].as_u64()?,
             label,
@@ -245,7 +440,7 @@ impl Broadcast {
             live,
             formula1,
             path: path.to_owned(),
-            picture: if picture.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { picture } else { String::new() },
+            picture: picture(meta),
         })
     }
 
@@ -283,8 +478,7 @@ impl OnAir {
                 id: b.id,
                 label: b.label.clone(),
                 meeting: b.meeting.clone(),
-                image: (!b.picture.is_empty())
-                    .then(|| format!("{F1TV}/image-resizer/image/{}?w=640&h=360&q=HI&o=L", b.picture)),
+                image: image_url(&b.picture),
                 when: if live { "Live".to_owned() } else { format!("In {}", countdown(b.start.duration_since(now))) },
                 live,
             })
@@ -1318,5 +1512,51 @@ mod tests {
         assert_eq!(countdown(SignedDuration::from_mins(200)), "3 h 20 min");
         assert_eq!(countdown(SignedDuration::from_mins(3 * 1440 + 125)), "3 d 2 h");
         assert_eq!(countdown(SignedDuration::from_secs(20)), "1 min");
+    }
+
+    fn meeting(key: &str, name: &str, country: &str, start: &str) -> Value {
+        json!({ "actions": [{ "href": format!("/page/{key}/x") }], "metadata": { "contentSubtype": "MEETING",
+            "emfAttributes": { "MeetingKey": key, "Meeting_Name": name, "Meeting_Country_Name": country, "Meeting_Start_Date": start } } })
+    }
+
+    #[test]
+    fn search_picks_the_weekends_matching_most_words() {
+        let page = json!({ "resultObj": { "containers": [
+            meeting("1297", "United States Grand Prix", "United States", "2026-10-23"),
+            meeting("1302", "Abu Dhabi Grand Prix", "United Arab Emirates", "2026-12-04"),
+            meeting("1300", "Las Vegas Grand Prix", "United States", "2026-11-19"),
+            meeting("1301", "Qatar Grand Prix", "Qatar", "2026-11-27"),
+        ] } });
+        let meetings = Meeting::all(&page);
+        let keys = |q: &str| Meeting::pick(&meetings, &words(q)).iter().map(|m| m.key.as_str()).collect::<Vec<_>>();
+
+        assert_eq!(keys("Qatar Grand Prix"), ["1301"]);
+        assert_eq!(keys("united states"), ["1300", "1297"], "both words, newest first; not Abu Dhabi");
+        assert!(keys("formula 1 grand prix").is_empty(), "no word names a weekend");
+    }
+
+    #[test]
+    fn search_narrows_a_weekends_videos_by_the_other_words() {
+        let video = |id: u64, subtype: &str, title: &str, genre: &str, series: &str, start: i64| {
+            json!({ "actions": [{ "href": format!("/detail/{id}/x?action=play") }], "metadata": { "contentSubtype": subtype,
+                "contentId": id, "title": title, "genres": [genre], "duration": 7061, "emfAttributes": { "Series": series, "sessionStartDate": start } } })
+        };
+        let page = json!({ "resultObj": { "containers": [
+            video(1, "REPLAY", "2026 Qatar GP - Qualifying", "Qualifying", "FORMULA 1", 2),
+            video(6, "REPLAY", "2026 Qatar GP - F1 Kids", "Race", "FORMULA 1", 3),
+            video(2, "REPLAY", "2026 Qatar Grand Prix", "Race", "FORMULA 1", 3),
+            video(5, "REPLAY", "Post-Race Show - Qatar", "Post-Race Show", "FORMULA 1", 4),
+            video(3, "PRESS CONFERENCE", "Post-Race Press Conference - Qatar", "Race", "FORMULA 1", 4),
+            video(4, "REPLAY", "2026 Qatar GP - F2 Feature Race", "Race", "FORMULA 2", 5),
+        ] } });
+        let titles = |narrow: &[&str]| videos(&page, narrow).into_iter().map(|t| t.title).collect::<Vec<_>>();
+
+        assert_eq!(
+            titles(&[]),
+            ["2026 Qatar Grand Prix", "2026 Qatar GP - F1 Kids", "2026 Qatar GP - Qualifying", "2026 Qatar GP - F2 Feature Race", "Post-Race Show - Qatar"]
+        );
+        assert_eq!(titles(&["qualifying"]), ["2026 Qatar GP - Qualifying"]);
+        assert_eq!(titles(&["sprint"]).len(), 5, "a word nothing has narrows nothing");
+        assert_eq!(videos(&page, &[])[0].detail, "Replay · 1 h 57 min");
     }
 }
